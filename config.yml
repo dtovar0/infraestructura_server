@@ -97,3 +97,35 @@ vaultwarden_signups_allowed: true   # ponlo en false tras crear tu cuenta
 # WireGuard
 wireguard_peers: 3                  # nº de clientes a generar
 wireguard_serverurl: ""             # vacío = IP principal del servidor
+
+# ----------------------------------------------------------------------------
+# Integraciones: Active Directory y SSO con Authelia
+# ----------------------------------------------------------------------------
+# AD:  Authelia y TACACS+ autentican contra Active Directory (ad_enabled)
+# SSO: NetBox y Vaultwarden usan Authelia como proveedor OIDC, y Graylog se
+#      integra vía Trusted Header Authentication (sso_enabled)
+#
+# El SSO OIDC requiere que los servicios y Authelia tengan nombre DNS y TLS
+# (un reverse proxy con certificados delante de todos). Las URLs públicas de
+# abajo deben ser subdominios de authelia_domain para que la cookie de sesión
+# de Authelia funcione también con el forward-auth de Graylog.
+
+# --- Active Directory ---
+ad_enabled: false
+ad_url: "ldaps://dc01.midominio.local"
+ad_base_dn: "DC=midominio,DC=local"
+ad_bind_user: "CN=svc-sso,CN=Users,DC=midominio,DC=local"
+ad_bind_password: ""                # ⚠️ NO la subas a git: usa ansible-vault o -e
+ad_tls_skip_verify: false           # true si el DC usa certificado autofirmado
+# Grupos de AD para TACACS+ (autorización por pertenencia a grupo)
+ad_tacacs_admin_group: "tacacs-admins"        # priv-lvl 15
+ad_tacacs_readonly_group: "tacacs-operadores" # priv-lvl 1
+
+# --- SSO con Authelia (OIDC / forward-auth) ---
+sso_enabled: false
+authelia_public_url: "https://auth.lab.local"
+netbox_public_url: "https://netbox.lab.local"
+vaultwarden_public_url: "https://vault.lab.local"
+graylog_public_url: "https://graylog.lab.local"
+vaultwarden_sso_only: false         # true = deshabilita el login local de Vaultwarden
+graylog_trusted_proxies: "127.0.0.1/32, ::1/128"  # IPs del reverse proxy con forward-auth

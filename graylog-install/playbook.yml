@@ -27,6 +27,10 @@
     # Secreto de Graylog: se genera una vez y se guarda en ./credentials/ en la
     # máquina de control para que el playbook sea idempotente.
     graylog_password_secret: "{{ lookup('password', playbook_dir + '/credentials/graylog_password_secret length=96 chars=ascii_letters,digits') }}"
+    # SSO con Authelia vía Trusted Header Authentication (ver README):
+    # se activa con sso_enabled en ../config.yml
+    sso_enabled: false
+    graylog_trusted_proxies: "127.0.0.1/32, ::1/128"
 
   pre_tasks:
     - name: Verificar que la distribución está soportada
@@ -229,6 +233,14 @@
       loop_control:
         label: "{{ item.key }}"
       no_log: true
+      notify: Reiniciar Graylog
+
+    - name: Configurar trusted_proxies para SSO con Authelia (forward-auth)
+      ansible.builtin.lineinfile:
+        path: /etc/graylog/server/server.conf
+        regexp: "^#?\\s*trusted_proxies\\s*="
+        line: "trusted_proxies = {{ graylog_trusted_proxies }}"
+      when: sso_enabled
       notify: Reiniciar Graylog
 
     - name: Arrancar y habilitar graylog-server

@@ -1,5 +1,7 @@
 # {{ ansible_managed }}
-# Configuración mínima de Authelia (backend de usuarios en archivo, SQLite local)
+# Configuración de Authelia
+#   - Backend de usuarios: archivo local o Active Directory (ad_enabled)
+#   - Proveedor OIDC para NetBox y Vaultwarden (sso_enabled)
 
 theme: auto
 
@@ -17,8 +19,21 @@ totp:
   issuer: '{{ authelia_domain }}'
 
 authentication_backend:
+{% if ad_enabled | default(false) %}
+  ldap:
+    implementation: 'activedirectory'
+    address: '{{ ad_url }}'
+    base_dn: '{{ ad_base_dn }}'
+    user: '{{ ad_bind_user }}'
+    password: '{{ ad_bind_password }}'
+{% if ad_tls_skip_verify | default(false) %}
+    tls:
+      skip_verify: true
+{% endif %}
+{% else %}
   file:
     path: /config/users_database.yml
+{% endif %}
 
 access_control:
   default_policy: one_factor
@@ -27,7 +42,7 @@ session:
   secret: '{{ authelia_session_secret }}'
   cookies:
     - domain: '{{ authelia_domain }}'
-      authelia_url: 'https://auth.{{ authelia_domain }}'
+      authelia_url: '{{ authelia_public_url if sso_enabled | default(false) else "https://auth." + authelia_domain }}'
 
 regulation:
   max_retries: 3
@@ -42,3 +57,27 @@ storage:
 notifier:
   filesystem:
     filename: /config/notification.txt
+{% if sso_enabled | default(false) %}
+
+identity_providers:
+  oidc:
+    hmac_secret: '{{ authelia_oidc_hmac }}'
+    jwks:
+      - key: |
+{{ authelia_oidc_jwks_key | indent(10, true) }}
+    clients:
+{% for client in authelia_oidc_clients %}
+      - client_id: '{{ client.id }}'
+        client_name: '{{ client.name }}'
+        client_secret: '{{ authelia_client_hashes[client.id] }}'
+        public: false
+        authorization_policy: 'one_factor'
+        redirect_uris:
+          - '{{ client.redirect }}'
+        scopes: {{ client.scopes | to_json }}
+{% if 'offline_access' in client.scopes %}
+        grant_types: ['authorization_code', 'refresh_token']
+{% endif %}
+        userinfo_signed_response_alg: 'none'
+{% endfor %}
+{% endif %}

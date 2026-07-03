@@ -30,6 +30,12 @@
     # de control para que el playbook sea idempotente.
     netbox_db_password: "{{ lookup('password', playbook_dir + '/credentials/netbox_db_password length=32 chars=ascii_letters,digits') }}"
     netbox_secret_key: "{{ lookup('password', playbook_dir + '/credentials/netbox_secret_key length=60 chars=ascii_letters,digits') }}"
+    # SSO con Authelia (se activa con sso_enabled en ../config.yml). El client
+    # secret se comparte con docker-services vía credentials/ de la raíz.
+    sso_enabled: false
+    authelia_public_url: "https://auth.lab.local"
+    netbox_public_url: "https://netbox.lab.local"
+    netbox_oidc_secret: "{{ lookup('password', playbook_dir + '/../credentials/oidc_netbox_secret length=64 chars=ascii_letters,digits') }}"
     # Python que usará el venv de NetBox (4.6 requiere 3.12+)
     netbox_python: /usr/bin/python3.12
 

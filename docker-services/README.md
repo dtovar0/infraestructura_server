@@ -5,7 +5,7 @@ configuración). El playbook instala **Docker Engine + compose plugin** desde
 los repositorios oficiales de Docker y despliega cada servicio en
 `/opt/docker/<servicio>` en el nodo destino.
 
-```
+```text
 docker-services/
 ├── playbook.yml          # instala Docker y despliega todo
 ├── authelia/             # SSO / autenticación (puerto 9091)
@@ -43,7 +43,7 @@ ansible-playbook -i inventory.ini playbook.yml -K \
 ## Servicios
 
 | Servicio | Imagen | Acceso | Credenciales por defecto |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Authelia | `authelia/authelia:4.39` | `http://<ip>:9091` | `admin` / `authelia_admin_password` (def. `admin`) |
 | TACACS+ | `dchidell/docker-tacacs` | puerto `49/tcp` | usuarios `admin`/`operador`, clave en `credentials/tacacs_key` |
 | Vaultwarden | `vaultwarden/server:latest` | `http://<ip>:8222` | registro abierto; panel `/admin` con token de `credentials/` |
@@ -68,6 +68,26 @@ ansible-playbook -i inventory.ini playbook.yml -K \
   códigos QR en `/opt/docker/wireguard/config/peer*/`). Requiere el módulo
   `wireguard` del kernel: incluido en Ubuntu y RHEL/Rocky 9; en **Rocky 8**
   instala antes `kmod-wireguard` desde ELRepo.
+
+## Integraciones (AD / SSO)
+
+Se controlan desde el `config.yml` de la raíz del repo:
+
+- **`ad_enabled: true`**: Authelia pasa de usuarios en archivo a LDAP contra
+  Active Directory, y TACACS+ autentica usuarios de AD vía MAVIS
+  (`mavis_tacplus_ldap.pl`, incluido en la imagen). La autorización TACACS+
+  es por grupo de AD: los usuarios de `ad_tacacs_admin_group` reciben
+  priv-lvl 15 y los de `ad_tacacs_readonly_group` priv-lvl 1. Los usuarios
+  locales del `tac_user.cfg` siguen funcionando.
+- **`sso_enabled: true`**: Authelia se convierte en proveedor OIDC para
+  NetBox y Vaultwarden. El playbook genera la clave RSA de firma, hashea los
+  client secrets (pbkdf2) con el propio contenedor y registra los clientes.
+  Los secretos en claro quedan en `credentials/` de la raíz del repo, que es
+  de donde los lee también `netbox-install`.
+
+Para el SSO hacen falta DNS y TLS delante de los servicios (las URLs
+`*_public_url` del config). El SSO de Vaultwarden requiere la versión 1.34+
+(la imagen `latest` ya lo incluye).
 
 ## Secretos
 

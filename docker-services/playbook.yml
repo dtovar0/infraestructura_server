@@ -50,6 +50,25 @@
     wireguard_peers: 3                  # nº de clientes a generar
     wireguard_serverurl: ""             # vacío = IP principal del servidor
 
+    # --- Integraciones (se activan desde ../config.yml) ---
+    ad_enabled: false                   # Authelia y TACACS+ contra Active Directory
+    sso_enabled: false                  # Authelia como proveedor OIDC
+    authelia_public_url: "https://auth.{{ authelia_domain }}"
+    netbox_public_url: "https://netbox.{{ authelia_domain }}"
+    vaultwarden_public_url: "https://vault.{{ authelia_domain }}"
+    # Clientes OIDC que se registran en Authelia
+    authelia_oidc_clients:
+      - id: netbox
+        name: NetBox
+        secret: "{{ netbox_oidc_secret }}"
+        redirect: "{{ netbox_public_url }}/oauth/complete/oidc/"
+        scopes: ["openid", "profile", "email"]
+      - id: vaultwarden
+        name: Vaultwarden
+        secret: "{{ vaultwarden_oidc_secret }}"
+        redirect: "{{ vaultwarden_public_url }}/identity/connect/oidc-signin"
+        scopes: ["openid", "profile", "email", "offline_access"]
+
     # Secretos: se generan una vez y se guardan en ./credentials/ en la máquina
     # de control para que el playbook sea idempotente.
     authelia_jwt_secret: "{{ lookup('password', playbook_dir + '/credentials/authelia_jwt_secret length=64 chars=ascii_letters,digits') }}"
@@ -57,6 +76,11 @@
     authelia_storage_key: "{{ lookup('password', playbook_dir + '/credentials/authelia_storage_key length=64 chars=ascii_letters,digits') }}"
     tacacs_key: "{{ lookup('password', playbook_dir + '/credentials/tacacs_key length=32 chars=ascii_letters,digits') }}"
     vaultwarden_admin_token: "{{ lookup('password', playbook_dir + '/credentials/vaultwarden_admin_token length=48 chars=ascii_letters,digits') }}"
+    # Secretos OIDC compartidos con otros playbooks: van en credentials/ de la
+    # RAÍZ del repo para que netbox-install lea el mismo valor.
+    authelia_oidc_hmac: "{{ lookup('password', playbook_dir + '/../credentials/authelia_oidc_hmac length=64 chars=ascii_letters,digits') }}"
+    netbox_oidc_secret: "{{ lookup('password', playbook_dir + '/../credentials/oidc_netbox_secret length=64 chars=ascii_letters,digits') }}"
+    vaultwarden_oidc_secret: "{{ lookup('password', playbook_dir + '/../credentials/oidc_vaultwarden_secret length=64 chars=ascii_letters,digits') }}"
 
   pre_tasks:
     - name: Verificar que la distribución está soportada
@@ -159,11 +183,93 @@
             state: directory
             mode: "0755"
 
+        # --- Material criptográfico OIDC (solo con sso_enabled) ---
+        - name: Generar clave RSA para firmar tokens OIDC
+          ansible.builtin.command: openssl genrsa -out {{ docker_root }}/authelia/config/oidc_jwks.pem 4096
+          args:
+            creates: "{{ docker_root }}/authelia/config/oidc_jwks.pem"
+          when: sso_enabled
+
+        - name: Leer la clave RSA de OIDC
+          ansible.builtin.slurp:
+            src: "{{ docker_root }}/authelia/config/oidc_jwks.pem"
+          register: authelia_oidc_key_slurp
+          no_log: true
+          when: sso_enabled
+
+        - name: Crear directorio de hashes de clientes OIDC
+          ansible.builtin.file:
+            path: "{{ docker_root }}/authelia/config/clients"
+            state: directory
+            mode: "0700"
+          when: sso_enabled
+
+        - name: Comprobar hashes existentes de los clientes OIDC
+          ansible.builtin.stat:
+            path: "{{ docker_root }}/authelia/config/clients/{{ item.id }}.hash"
+          loop: "{{ authelia_oidc_clients }}"
+          loop_control:
+            label: "{{ item.id }}"
+          register: oidc_hash_stats
+          when: sso_enabled
+
+        - name: Generar hash pbkdf2 de los client secrets
+          ansible.builtin.command:
+            argv:
+              - docker
+              - run
+              - --rm
+              - authelia/authelia:4.39
+              - authelia
+              - crypto
+              - hash
+              - generate
+              - pbkdf2
+              - --variant
+              - sha512
+              - --password
+              - "{{ item.item.secret }}"
+          loop: "{{ oidc_hash_stats.results | default([]) }}"
+          loop_control:
+            label: "{{ item.item.id | default('') }}"
+          register: oidc_hash_gen
+          changed_when: true
+          no_log: true
+          when: sso_enabled and not (item.stat.exists | default(true))
+
+        - name: Guardar hashes de los clientes OIDC
+          ansible.builtin.copy:
+            content: "{{ item.stdout | regex_search('\\$pbkdf2-sha512\\$\\S+') }}"
+            dest: "{{ docker_root }}/authelia/config/clients/{{ item.item.item.id }}.hash"
+            mode: "0600"
+          loop: "{{ oidc_hash_gen.results | default([]) }}"
+          loop_control:
+            label: "{{ item.item.item.id | default('') }}"
+          no_log: true
+          when: sso_enabled and item is not skipped
+
+        - name: Leer hashes de los clientes OIDC
+          ansible.builtin.slurp:
+            src: "{{ docker_root }}/authelia/config/clients/{{ item.id }}.hash"
+          loop: "{{ authelia_oidc_clients }}"
+          loop_control:
+            label: "{{ item.id }}"
+          register: oidc_hash_files
+          no_log: true
+          when: sso_enabled
+
         - name: Instalar configuration.yml de Authelia
           ansible.builtin.template:
             src: authelia/configuration.yml.j2
             dest: "{{ docker_root }}/authelia/config/configuration.yml"
             mode: "0600"
+          vars:
+            authelia_oidc_jwks_key: "{{ (authelia_oidc_key_slurp.content | b64decode) if sso_enabled else '' }}"
+            authelia_client_hashes: >-
+              {{ dict(oidc_hash_files.results | map(attribute='item.id')
+                 | zip(oidc_hash_files.results | map(attribute='content')
+                       | map('b64decode') | map('trim')))
+                 if sso_enabled else {} }}
           no_log: true
           notify: Reiniciar Authelia
 
@@ -173,10 +279,12 @@
             dest: "{{ docker_root }}/authelia/.env"
             mode: "0644"
 
+        # --- Base de usuarios local (solo cuando no se usa Active Directory) ---
         - name: Comprobar si ya existe la base de usuarios de Authelia
           ansible.builtin.stat:
             path: "{{ docker_root }}/authelia/config/users_database.yml"
           register: authelia_users_file
+          when: not ad_enabled
 
         - name: Generar hash argon2 de la contraseña del admin
           ansible.builtin.command:
@@ -195,7 +303,7 @@
           register: authelia_hash_out
           changed_when: false
           no_log: true
-          when: not authelia_users_file.stat.exists
+          when: not ad_enabled and not authelia_users_file.stat.exists
 
         - name: Instalar users_database.yml de Authelia
           ansible.builtin.template:
@@ -205,7 +313,7 @@
           vars:
             authelia_admin_hash: "{{ authelia_hash_out.stdout | regex_search('\\$argon2id\\$\\S+') }}"
           no_log: true
-          when: not authelia_users_file.stat.exists
+          when: not ad_enabled and not authelia_users_file.stat.exists
 
     # ------------------------------------------------------------------
     # TACACS+

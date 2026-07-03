@@ -30,6 +30,20 @@ REDIS = {
 }
 
 SECRET_KEY = '{{ netbox_secret_key }}'
+{% if sso_enabled | default(false) %}
+
+# --- SSO con Authelia (OIDC) ---
+REMOTE_AUTH_ENABLED = True
+REMOTE_AUTH_BACKEND = 'social_core.backends.open_id_connect.OpenIdConnectAuth'
+REMOTE_AUTH_AUTO_CREATE_USER = True
+SOCIAL_AUTH_OIDC_OIDC_ENDPOINT = '{{ authelia_public_url }}'
+SOCIAL_AUTH_OIDC_KEY = 'netbox'
+SOCIAL_AUTH_OIDC_SECRET = '{{ netbox_oidc_secret }}'
+SOCIAL_AUTH_OIDC_SCOPE = ['openid', 'profile', 'email']
+LOGOUT_REDIRECT_URL = '{{ authelia_public_url }}/logout'
+CSRF_TRUSTED_ORIGINS = ['{{ netbox_public_url }}']
+{% else %}
 
 # Si accedes por un nombre DNS y el login da error CSRF, añade el origen aquí:
 # CSRF_TRUSTED_ORIGINS = ['http://netbox.midominio.local']
+{% endif %}
