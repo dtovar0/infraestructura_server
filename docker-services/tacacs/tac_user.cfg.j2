@@ -1,0 +1,35 @@
+# {{ ansible_managed }}
+# Usuarios y clave TACACS+ (sintaxis de tac_plus de Marc Huber; este archivo
+# lo incluye el tac_base.cfg de la imagen)
+
+host = world {
+    address = 0.0.0.0/0
+    key = {{ tacacs_key }}
+    enable 15 = clear {{ tacacs_enable_password }}
+}
+
+group = priv-15 {
+    service = shell {
+        default command = permit
+        default attribute = permit
+        set priv-lvl = 15
+    }
+}
+
+group = priv-1 {
+    service = shell {
+        default command = permit
+        default attribute = permit
+        set priv-lvl = 1
+    }
+}
+
+user = {{ tacacs_admin_user }} {
+    login = clear {{ tacacs_admin_password }}
+    member = priv-15
+}
+
+user = {{ tacacs_readonly_user }} {
+    login = clear {{ tacacs_readonly_password }}
+    member = priv-1
+}

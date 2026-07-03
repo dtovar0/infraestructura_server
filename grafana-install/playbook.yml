@@ -1,0 +1,174 @@
+---
+# Instalación local de Grafana OSS desde los repositorios oficiales de Grafana Labs
+# Soporta: RHEL/Rocky 8-9 y Ubuntu Server 22.04/24.04
+#
+# Uso:
+#   ansible-playbook -i inventory.ini playbook.yml -K
+#
+# La contraseña inicial del usuario "admin" se define en grafana_admin_password
+# (solo aplica en la primera inicialización; después se gestiona desde la web).
+
+- name: Instalar Grafana en local (RHEL/Rocky y Ubuntu)
+  hosts: grafana
+  become: true
+
+  # Configuración central: lo definido en ../config.yml prevalece sobre los
+  # valores por defecto de este playbook.
+  vars_files:
+    - "{{ playbook_dir }}/../config.yml"
+
+  vars:
+    grafana_http_port: 3000
+    grafana_admin_password: "admin"   # contraseña inicial del usuario admin
+    # "grafana" instala la última estable; usa p.ej. "grafana-11.6.*" para fijar rama
+    grafana_package: grafana
+
+  pre_tasks:
+    - name: Verificar que la distribución está soportada
+      ansible.builtin.assert:
+        that: ansible_os_family in ['RedHat', 'Debian']
+        fail_msg: "Distribución no soportada: {{ ansible_distribution }}"
+
+  tasks:
+    # ------------------------------------------------------------------
+    # Repositorio oficial de Grafana
+    # ------------------------------------------------------------------
+    - name: Instalar prerrequisitos (Ubuntu)
+      ansible.builtin.apt:
+        name:
+          - gnupg
+          - curl
+          - ca-certificates
+          - apt-transport-https
+        state: present
+        update_cache: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Crear directorio de keyrings APT
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+      when: ansible_os_family == 'Debian'
+
+    - name: Descargar clave GPG de Grafana (Ubuntu)
+      ansible.builtin.shell: >
+        curl -fsSL https://apt.grafana.com/gpg.key
+        | gpg --dearmor -o /etc/apt/keyrings/grafana.gpg
+      args:
+        creates: /etc/apt/keyrings/grafana.gpg
+      when: ansible_os_family == 'Debian'
+
+    - name: Añadir repositorio de Grafana (Ubuntu)
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [signed-by=/etc/apt/keyrings/grafana.gpg]
+          https://apt.grafana.com stable main
+        filename: grafana
+        state: present
+      when: ansible_os_family == 'Debian'
+
+    - name: Añadir repositorio de Grafana (RHEL/Rocky)
+      ansible.builtin.yum_repository:
+        name: grafana
+        description: Grafana OSS Repository
+        baseurl: https://rpm.grafana.com
+        gpgcheck: true
+        repo_gpgcheck: true
+        gpgkey: https://rpm.grafana.com/gpg.key
+        enabled: true
+      when: ansible_os_family == 'RedHat'
+
+    # ------------------------------------------------------------------
+    # Instalación y configuración
+    # ------------------------------------------------------------------
+    - name: Instalar Grafana
+      ansible.builtin.package:
+        name: "{{ grafana_package }}"
+        state: present
+        update_cache: "{{ ansible_os_family == 'Debian' }}"
+
+    - name: Configurar puerto HTTP
+      community.general.ini_file:
+        path: /etc/grafana/grafana.ini
+        section: server
+        option: http_port
+        value: "{{ grafana_http_port }}"
+        owner: root
+        group: grafana
+        mode: "0640"
+      notify: Reiniciar Grafana
+
+    - name: Configurar contraseña inicial del admin
+      community.general.ini_file:
+        path: /etc/grafana/grafana.ini
+        section: security
+        option: admin_password
+        value: "{{ grafana_admin_password }}"
+        owner: root
+        group: grafana
+        mode: "0640"
+      no_log: true
+      notify: Reiniciar Grafana
+
+    - name: Arrancar y habilitar Grafana
+      ansible.builtin.systemd:
+        name: grafana-server
+        state: started
+        enabled: true
+        daemon_reload: true
+
+    - name: Forzar handlers pendientes antes de comprobar Grafana
+      ansible.builtin.meta: flush_handlers
+
+    # ------------------------------------------------------------------
+    # Firewall (solo si firewalld/ufw ya están activos)
+    # ------------------------------------------------------------------
+    - name: Recopilar estado de los servicios
+      ansible.builtin.service_facts:
+
+    - name: Abrir puerto {{ grafana_http_port }}/tcp en firewalld (RHEL/Rocky)
+      ansible.posix.firewalld:
+        port: "{{ grafana_http_port }}/tcp"
+        permanent: true
+        immediate: true
+        state: enabled
+      when:
+        - ansible_os_family == 'RedHat'
+        - "'firewalld.service' in ansible_facts.services | default({})"
+        - ansible_facts.services['firewalld.service'].state == 'running'
+
+    - name: Abrir puerto {{ grafana_http_port }}/tcp en ufw (Ubuntu)
+      community.general.ufw:
+        rule: allow
+        port: "{{ grafana_http_port }}"
+        proto: tcp
+      when:
+        - ansible_os_family == 'Debian'
+        - "'ufw.service' in ansible_facts.services | default({})"
+        - ansible_facts.services['ufw.service'].state == 'running'
+
+    # ------------------------------------------------------------------
+    # Comprobación final
+    # ------------------------------------------------------------------
+    - name: Esperar a que Grafana responda
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ grafana_http_port }}/api/health"
+        status_code: 200
+      register: grafana_ping
+      retries: 24
+      delay: 5
+      until: grafana_ping.status | default(0) == 200
+
+    - name: Resumen de la instalación
+      ansible.builtin.debug:
+        msg:
+          - "Grafana instalado correctamente."
+          - "URL: http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}:{{ grafana_http_port }}"
+          - "Usuario: admin / Contraseña: la definida en grafana_admin_password"
+
+  handlers:
+    - name: Reiniciar Grafana
+      ansible.builtin.systemd:
+        name: grafana-server
+        state: restarted

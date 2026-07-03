@@ -1,0 +1,19 @@
+# {{ ansible_managed }}
+# PowerDNS Recursor (formato YAML, usado por las versiones 5.x)
+# Si el recursor instalado es 4.x este archivo se ignora y se usa recursor.conf
+
+incoming:
+  listen:
+    - "{{ recursor_listen_address }}:53"
+  allow_from:
+{% for cidr in recursor_allow_from %}
+    - "{{ cidr }}"
+{% endfor %}
+
+recursor:
+  forward_zones:
+{% for zone in pdns_zones %}
+    - zone: "{{ zone }}"
+      forwarders:
+        - "127.0.0.1:{{ pdns_auth_port }}"
+{% endfor %}

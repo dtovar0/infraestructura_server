@@ -1,0 +1,34 @@
+<?php
+// {{ ansible_managed }}
+// Configuración de Poweradmin (sobrescribe config/settings.defaults.php)
+
+return [
+    'database' => [
+        'host' => '127.0.0.1',
+        'user' => '{{ pdns_db_user }}',
+        'password' => '{{ pdns_db_password }}',
+        'name' => '{{ pdns_db_name }}',
+        'type' => 'mysql',
+        'charset' => 'latin1',
+    ],
+
+    'security' => [
+        'session_key' => '{{ poweradmin_session_key }}',
+        'password_encryption' => 'bcrypt',
+    ],
+
+    'dns' => [
+        'hostmaster' => 'hostmaster.{{ pdns_zones[0] }}',
+        'ns1' => 'ns1.{{ pdns_zones[0] }}',
+        'ns2' => 'ns2.{{ pdns_zones[0] }}',
+    ],
+
+    'pdns_api' => [
+        'url' => 'http://127.0.0.1:{{ pdns_api_port }}',
+        'key' => '{{ pdns_api_key }}',
+    ],
+
+    'interface' => [
+        'language' => 'en_EN',
+    ],
+];

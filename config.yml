@@ -1,0 +1,99 @@
+---
+# ============================================================================
+# Configuración central de todos los playbooks del repositorio
+# ============================================================================
+# Todos los playbooks cargan este archivo (vars_files). Lo que definas aquí
+# PREVALECE sobre los valores por defecto de cada playbook, así que este es
+# el único archivo que necesitas editar para personalizar una instalación.
+#
+# También puedes sobrescribir puntualmente en la línea de comandos:
+#   ansible-playbook -i inventory.ini playbook.yml -K -e variable=valor
+#
+# Los secretos autogenerados (claves de API, contraseñas de BD, etc.) NO van
+# aquí: se generan solos la primera vez y quedan en credentials/ de cada
+# playbook (directorio ignorado por git).
+
+# ----------------------------------------------------------------------------
+# Global
+# ----------------------------------------------------------------------------
+timezone: UTC
+
+# ----------------------------------------------------------------------------
+# Graylog (graylog-install)
+# ----------------------------------------------------------------------------
+graylog_version: "6.1"              # rama del repo de Graylog (6.1, 6.2, ...)
+mongodb_version: "7.0"
+opensearch_heap: "1g"               # ajusta según la RAM disponible
+graylog_root_password: "admin"      # contraseña del usuario admin de la web
+graylog_http_bind: "0.0.0.0:9000"
+opensearch_admin_password: "Graylog#Local2026"
+
+# ----------------------------------------------------------------------------
+# NetBox (netbox-install)
+# ----------------------------------------------------------------------------
+netbox_version: "4.6.4"             # https://github.com/netbox-community/netbox/releases
+netbox_db_name: netbox
+netbox_db_user: netbox
+netbox_admin_user: admin
+netbox_admin_password: "admin"      # contraseña del superusuario de la web
+netbox_admin_email: "admin@example.com"
+netbox_allowed_hosts: ["*"]
+
+# ----------------------------------------------------------------------------
+# PowerDNS + Poweradmin (powerdns-install)
+# ----------------------------------------------------------------------------
+pdns_zones:                         # zonas autoritativas locales
+  - lab.local
+pdns_auth_address: "127.0.0.1"
+pdns_auth_port: 5300
+pdns_api_port: 8081
+recursor_listen_address: "0.0.0.0"
+recursor_allow_from:                # redes autorizadas a consultar el recursor
+  - 127.0.0.0/8
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+pdns_manage_resolved: true          # Ubuntu: liberar el puerto 53 de systemd-resolved
+pdns_db_name: powerdns
+pdns_db_user: powerdns
+poweradmin_version: "4.2.4"         # https://github.com/poweradmin/poweradmin/releases
+poweradmin_admin_user: admin
+poweradmin_admin_password: "admin"  # contraseña del admin de la web
+poweradmin_admin_email: "admin@example.com"
+
+# ----------------------------------------------------------------------------
+# Grafana (grafana-install)
+# ----------------------------------------------------------------------------
+grafana_http_port: 3000
+grafana_admin_password: "admin"     # contraseña inicial del admin
+grafana_package: grafana            # grafana | grafana-enterprise | grafana-11.6.*
+
+# ----------------------------------------------------------------------------
+# Servicios en Docker (docker-services)
+# ----------------------------------------------------------------------------
+docker_root: /opt/docker
+docker_services:                    # comenta los que no quieras desplegar
+  - authelia
+  - tacacs
+  - vaultwarden
+  - wireguard
+
+# Authelia
+authelia_domain: lab.local          # dominio de las cookies de sesión
+authelia_admin_user: admin
+authelia_admin_password: "admin"    # solo se usa al generar el hash inicial
+authelia_admin_email: admin@example.com
+
+# TACACS+
+tacacs_admin_user: admin
+tacacs_admin_password: "admin"
+tacacs_readonly_user: operador
+tacacs_readonly_password: "operador"
+tacacs_enable_password: "enable"
+
+# Vaultwarden
+vaultwarden_signups_allowed: true   # ponlo en false tras crear tu cuenta
+
+# WireGuard
+wireguard_peers: 3                  # nº de clientes a generar
+wireguard_serverurl: ""             # vacío = IP principal del servidor

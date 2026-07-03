@@ -1,0 +1,35 @@
+# {{ ansible_managed }}
+# Configuración de NetBox generada por Ansible
+
+ALLOWED_HOSTS = {{ netbox_allowed_hosts | to_json }}
+
+DATABASE = {
+    'NAME': '{{ netbox_db_name }}',
+    'USER': '{{ netbox_db_user }}',
+    'PASSWORD': '{{ netbox_db_password }}',
+    'HOST': 'localhost',
+    'PORT': '',
+    'CONN_MAX_AGE': 300,
+}
+
+REDIS = {
+    'tasks': {
+        'HOST': 'localhost',
+        'PORT': 6379,
+        'PASSWORD': '',
+        'DATABASE': 0,
+        'SSL': False,
+    },
+    'caching': {
+        'HOST': 'localhost',
+        'PORT': 6379,
+        'PASSWORD': '',
+        'DATABASE': 1,
+        'SSL': False,
+    },
+}
+
+SECRET_KEY = '{{ netbox_secret_key }}'
+
+# Si accedes por un nombre DNS y el login da error CSRF, añade el origen aquí:
+# CSRF_TRUSTED_ORIGINS = ['http://netbox.midominio.local']

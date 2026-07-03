@@ -1,0 +1,410 @@
+---
+# Instalación local de NetBox (PostgreSQL + Redis + NetBox/gunicorn + nginx)
+# Soporta: RHEL/Rocky 8-9 y Ubuntu Server 22.04/24.04
+#
+# Uso:
+#   ansible-playbook -i inventory.ini playbook.yml -K
+#
+# La contraseña del superusuario "admin" de la web se define en
+# netbox_admin_password (cámbiala con -e netbox_admin_password='MiPassword').
+
+- name: Instalar NetBox en local (RHEL/Rocky y Ubuntu)
+  hosts: netbox
+  become: true
+
+  # Configuración central: lo definido en ../config.yml prevalece sobre los
+  # valores por defecto de este playbook.
+  vars_files:
+    - "{{ playbook_dir }}/../config.yml"
+
+  vars:
+    netbox_version: "4.6.4"           # revisa la última en https://github.com/netbox-community/netbox/releases
+    netbox_home: "/opt/netbox-{{ netbox_version }}"
+    netbox_db_name: netbox
+    netbox_db_user: netbox
+    netbox_admin_user: admin
+    netbox_admin_email: "admin@example.com"
+    netbox_admin_password: "admin"    # contraseña del superusuario de la web
+    netbox_allowed_hosts: ["*"]
+    # Secretos: se generan una vez y se guardan en ./credentials/ en la máquina
+    # de control para que el playbook sea idempotente.
+    netbox_db_password: "{{ lookup('password', playbook_dir + '/credentials/netbox_db_password length=32 chars=ascii_letters,digits') }}"
+    netbox_secret_key: "{{ lookup('password', playbook_dir + '/credentials/netbox_secret_key length=60 chars=ascii_letters,digits') }}"
+    # Python que usará el venv de NetBox (4.6 requiere 3.12+)
+    netbox_python: /usr/bin/python3.12
+
+  pre_tasks:
+    - name: Verificar que la distribución está soportada
+      ansible.builtin.assert:
+        that: ansible_os_family in ['RedHat', 'Debian']
+        fail_msg: "Distribución no soportada: {{ ansible_distribution }}"
+
+  tasks:
+    # ------------------------------------------------------------------
+    # Paquetes del sistema
+    # ------------------------------------------------------------------
+    - name: Instalar paquetes (Ubuntu)
+      ansible.builtin.apt:
+        name:
+          - postgresql
+          - redis-server
+          - nginx
+          - python3-psycopg2
+          - software-properties-common
+          - build-essential
+          - libxml2-dev
+          - libxslt1-dev
+          - libffi-dev
+          - libpq-dev
+          - libssl-dev
+          - zlib1g-dev
+          - acl
+        state: present
+        update_cache: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Añadir PPA deadsnakes para Python 3.12 (Ubuntu 22.04)
+      ansible.builtin.apt_repository:
+        repo: ppa:deadsnakes/ppa
+        state: present
+      when:
+        - ansible_os_family == 'Debian'
+        - ansible_distribution_version is version('24.04', '<')
+
+    - name: Instalar Python 3.12 (Ubuntu)
+      ansible.builtin.apt:
+        name:
+          - python3.12
+          - python3.12-venv
+          - python3.12-dev
+        state: present
+        update_cache: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Habilitar módulo redis:6 (RHEL/Rocky 8)
+      ansible.builtin.command: dnf -y module enable redis:6
+      register: redis_module
+      changed_when: "'Enabling' in redis_module.stdout or 'Habilitando' in redis_module.stdout"
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_distribution_major_version == '8'
+
+    - name: Habilitar módulo postgresql:16 (RHEL/Rocky)
+      ansible.builtin.command: dnf -y module enable postgresql:16
+      register: pg_module
+      changed_when: "'Enabling' in pg_module.stdout or 'Habilitando' in pg_module.stdout"
+      when: ansible_os_family == 'RedHat'
+
+    - name: Instalar paquetes (RHEL/Rocky)
+      ansible.builtin.dnf:
+        name:
+          - postgresql-server
+          - redis
+          - nginx
+          - python3.12
+          - python3.12-devel
+          - python3-psycopg2
+          - gcc
+          - libxml2-devel
+          - libxslt-devel
+          - libffi-devel
+          - libpq-devel
+          - openssl-devel
+          - redhat-rpm-config
+          - policycoreutils-python-utils
+          - tar
+          - acl
+        state: present
+      when: ansible_os_family == 'RedHat'
+
+    # ------------------------------------------------------------------
+    # PostgreSQL
+    # ------------------------------------------------------------------
+    - name: Inicializar PostgreSQL (RHEL/Rocky)
+      ansible.builtin.command: postgresql-setup --initdb
+      args:
+        creates: /var/lib/pgsql/data/PG_VERSION
+      when: ansible_os_family == 'RedHat'
+
+    - name: Arrancar y habilitar PostgreSQL
+      ansible.builtin.systemd:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Permitir autenticación por contraseña en localhost (RHEL/Rocky)
+      community.postgresql.postgresql_pg_hba:
+        dest: /var/lib/pgsql/data/pg_hba.conf
+        contype: host
+        databases: all
+        users: all
+        source: "{{ item }}"
+        method: scram-sha-256
+      loop:
+        - 127.0.0.1/32
+        - "::1/128"
+      when: ansible_os_family == 'RedHat'
+      notify: Reiniciar PostgreSQL
+
+    - name: Aplicar cambios de PostgreSQL antes de crear la base de datos
+      ansible.builtin.meta: flush_handlers
+
+    - name: Crear usuario de base de datos
+      community.postgresql.postgresql_user:
+        name: "{{ netbox_db_user }}"
+        password: "{{ netbox_db_password }}"
+      become_user: postgres
+      no_log: true
+
+    - name: Crear base de datos de NetBox
+      community.postgresql.postgresql_db:
+        name: "{{ netbox_db_name }}"
+        owner: "{{ netbox_db_user }}"
+      become_user: postgres
+
+    # ------------------------------------------------------------------
+    # Redis
+    # ------------------------------------------------------------------
+    - name: Arrancar y habilitar Redis
+      ansible.builtin.systemd:
+        name: "{{ 'redis-server' if ansible_os_family == 'Debian' else 'redis' }}"
+        state: started
+        enabled: true
+
+    # ------------------------------------------------------------------
+    # NetBox
+    # ------------------------------------------------------------------
+    - name: Crear usuario de sistema netbox
+      ansible.builtin.user:
+        name: netbox
+        system: true
+        shell: /usr/sbin/nologin
+        home: /opt/netbox
+        create_home: false
+
+    - name: Descargar y extraer NetBox {{ netbox_version }}
+      ansible.builtin.unarchive:
+        src: "https://github.com/netbox-community/netbox/archive/refs/tags/v{{ netbox_version }}.tar.gz"
+        dest: /opt
+        remote_src: true
+        creates: "{{ netbox_home }}"
+      register: netbox_extracted
+
+    - name: Crear enlace simbólico /opt/netbox
+      ansible.builtin.file:
+        src: "{{ netbox_home }}"
+        dest: /opt/netbox
+        state: link
+
+    - name: Configurar configuration.py
+      ansible.builtin.template:
+        src: templates/configuration.py.j2
+        dest: /opt/netbox/netbox/netbox/configuration.py
+        owner: root
+        group: netbox
+        mode: "0640"
+      no_log: true
+      notify: Reiniciar NetBox
+
+    - name: Copiar configuración de gunicorn
+      ansible.builtin.copy:
+        src: /opt/netbox/contrib/gunicorn.py
+        dest: /opt/netbox/gunicorn.py
+        remote_src: true
+        mode: "0644"
+      notify: Reiniciar NetBox
+
+    - name: Comprobar si ya existe el venv de NetBox
+      ansible.builtin.stat:
+        path: "{{ netbox_home }}/venv/bin/python"
+      register: netbox_venv
+
+    - name: Ejecutar upgrade.sh (venv, dependencias, migraciones, estáticos)
+      ansible.builtin.command: /opt/netbox/upgrade.sh
+      args:
+        chdir: /opt/netbox
+      environment:
+        PYTHON: "{{ netbox_python }}"
+      when: netbox_extracted is changed or not netbox_venv.stat.exists
+      register: netbox_upgrade
+      changed_when: true
+      notify: Reiniciar NetBox
+
+    - name: Dar permisos al usuario netbox sobre media, reports y scripts
+      ansible.builtin.file:
+        path: "/opt/netbox/netbox/{{ item }}"
+        state: directory
+        owner: netbox
+        recurse: true
+      loop:
+        - media
+        - reports
+        - scripts
+
+    - name: Crear superusuario de NetBox
+      ansible.builtin.command: /opt/netbox/venv/bin/python manage.py createsuperuser --noinput --username {{ netbox_admin_user }} --email {{ netbox_admin_email }}
+      args:
+        chdir: /opt/netbox/netbox
+      environment:
+        DJANGO_SUPERUSER_PASSWORD: "{{ netbox_admin_password }}"
+      register: netbox_superuser
+      changed_when: netbox_superuser.rc == 0
+      failed_when: netbox_superuser.rc != 0 and 'already taken' not in netbox_superuser.stderr
+      no_log: true
+
+    - name: Instalar unidades systemd de NetBox
+      ansible.builtin.copy:
+        src: "/opt/netbox/contrib/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        remote_src: true
+        mode: "0644"
+      loop:
+        - netbox.service
+        - netbox-rq.service
+      notify: Reiniciar NetBox
+
+    - name: Arrancar y habilitar servicios de NetBox
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+        daemon_reload: true
+      loop:
+        - netbox
+        - netbox-rq
+
+    # ------------------------------------------------------------------
+    # nginx
+    # ------------------------------------------------------------------
+    - name: Quitar default_server del server por defecto de nginx (RHEL/Rocky)
+      ansible.builtin.replace:
+        path: /etc/nginx/nginx.conf
+        regexp: '(listen\s+(?:\[::\]:)?80)\s+default_server(;)'
+        replace: '\1\2'
+      when: ansible_os_family == 'RedHat'
+      notify: Reiniciar nginx
+
+    - name: Instalar configuración de nginx (RHEL/Rocky)
+      ansible.builtin.template:
+        src: templates/nginx-netbox.conf.j2
+        dest: /etc/nginx/conf.d/netbox.conf
+        mode: "0644"
+      when: ansible_os_family == 'RedHat'
+      notify: Reiniciar nginx
+
+    - name: Instalar configuración de nginx (Ubuntu)
+      ansible.builtin.template:
+        src: templates/nginx-netbox.conf.j2
+        dest: /etc/nginx/sites-available/netbox
+        mode: "0644"
+      when: ansible_os_family == 'Debian'
+      notify: Reiniciar nginx
+
+    - name: Activar sitio de NetBox y quitar el default (Ubuntu)
+      ansible.builtin.file:
+        src: "{{ item.src | default(omit) }}"
+        path: "{{ item.path }}"
+        state: "{{ item.state }}"
+      loop:
+        - { path: /etc/nginx/sites-enabled/default, state: absent }
+        - { src: /etc/nginx/sites-available/netbox, path: /etc/nginx/sites-enabled/netbox, state: link }
+      when: ansible_os_family == 'Debian'
+      notify: Reiniciar nginx
+
+    # ------------------------------------------------------------------
+    # SELinux (RHEL/Rocky)
+    # ------------------------------------------------------------------
+    - name: Permitir a nginx conectar con gunicorn (SELinux)
+      ansible.posix.seboolean:
+        name: httpd_can_network_connect
+        state: true
+        persistent: true
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Etiquetar los estáticos de NetBox para nginx (SELinux)
+      community.general.sefcontext:
+        target: "/opt/netbox[^/]*/netbox/static(/.*)?"
+        setype: httpd_sys_content_t
+        state: present
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_selinux.status | default('disabled') == 'enabled'
+      register: netbox_sefcontext
+
+    - name: Aplicar contexto SELinux a los estáticos
+      ansible.builtin.command: restorecon -R {{ netbox_home }}/netbox/static
+      when: netbox_sefcontext is changed
+
+    - name: Arrancar y habilitar nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: started
+        enabled: true
+
+    - name: Forzar handlers pendientes antes de comprobar NetBox
+      ansible.builtin.meta: flush_handlers
+
+    # ------------------------------------------------------------------
+    # Firewall (solo si firewalld/ufw ya están activos)
+    # ------------------------------------------------------------------
+    - name: Recopilar estado de los servicios
+      ansible.builtin.service_facts:
+
+    - name: Abrir puerto 80/tcp en firewalld (RHEL/Rocky)
+      ansible.posix.firewalld:
+        service: http
+        permanent: true
+        immediate: true
+        state: enabled
+      when:
+        - ansible_os_family == 'RedHat'
+        - "'firewalld.service' in ansible_facts.services | default({})"
+        - ansible_facts.services['firewalld.service'].state == 'running'
+
+    - name: Abrir puerto 80/tcp en ufw (Ubuntu)
+      community.general.ufw:
+        rule: allow
+        port: "80"
+        proto: tcp
+      when:
+        - ansible_os_family == 'Debian'
+        - "'ufw.service' in ansible_facts.services | default({})"
+        - ansible_facts.services['ufw.service'].state == 'running'
+
+    - name: Esperar a que la interfaz web de NetBox responda
+      ansible.builtin.uri:
+        url: "http://127.0.0.1/login/"
+        status_code: 200
+      register: netbox_ping
+      retries: 30
+      delay: 5
+      until: netbox_ping.status | default(0) == 200
+
+    - name: Resumen de la instalación
+      ansible.builtin.debug:
+        msg:
+          - "NetBox instalado correctamente."
+          - "URL: http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}/"
+          - "Usuario: {{ netbox_admin_user }} / Contraseña: la definida en netbox_admin_password"
+
+  handlers:
+    - name: Reiniciar PostgreSQL
+      ansible.builtin.systemd:
+        name: postgresql
+        state: restarted
+
+    - name: Reiniciar NetBox
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: restarted
+        daemon_reload: true
+      loop:
+        - netbox
+        - netbox-rq
+
+    - name: Reiniciar nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: restarted

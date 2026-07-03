@@ -1,0 +1,317 @@
+---
+# Despliegue de servicios en Docker: Authelia, TACACS+, Vaultwarden y WireGuard
+# Instala Docker Engine (repos oficiales) y levanta cada servicio con su
+# docker-compose desde /opt/docker/<servicio>.
+# Soporta: RHEL/Rocky 8-9 y Ubuntu Server 22.04/24.04
+#
+# Uso:
+#   ansible-playbook -i inventory.ini playbook.yml -K
+#
+# Para desplegar solo algunos servicios:
+#   ansible-playbook -i inventory.ini playbook.yml -K \
+#     -e '{"docker_services": ["vaultwarden", "wireguard"]}'
+
+- name: Instalar Docker y desplegar Authelia, TACACS+, Vaultwarden y WireGuard
+  hosts: docker_services
+  become: true
+
+  # Configuración central: lo definido en ../config.yml prevalece sobre los
+  # valores por defecto de este playbook.
+  vars_files:
+    - "{{ playbook_dir }}/../config.yml"
+
+  vars:
+    docker_root: /opt/docker
+    docker_services:
+      - authelia
+      - tacacs
+      - vaultwarden
+      - wireguard
+
+    timezone: UTC
+
+    # --- Authelia ---
+    authelia_domain: lab.local          # dominio de las cookies de sesión
+    authelia_admin_user: admin
+    authelia_admin_password: "admin"    # solo se usa al generar el hash inicial
+    authelia_admin_email: admin@example.com
+
+    # --- TACACS+ ---
+    tacacs_admin_user: admin
+    tacacs_admin_password: "admin"
+    tacacs_readonly_user: operador
+    tacacs_readonly_password: "operador"
+    tacacs_enable_password: "enable"
+
+    # --- Vaultwarden ---
+    vaultwarden_signups_allowed: true   # ponlo en false tras crear tu cuenta
+
+    # --- WireGuard ---
+    wireguard_peers: 3                  # nº de clientes a generar
+    wireguard_serverurl: ""             # vacío = IP principal del servidor
+
+    # Secretos: se generan una vez y se guardan en ./credentials/ en la máquina
+    # de control para que el playbook sea idempotente.
+    authelia_jwt_secret: "{{ lookup('password', playbook_dir + '/credentials/authelia_jwt_secret length=64 chars=ascii_letters,digits') }}"
+    authelia_session_secret: "{{ lookup('password', playbook_dir + '/credentials/authelia_session_secret length=64 chars=ascii_letters,digits') }}"
+    authelia_storage_key: "{{ lookup('password', playbook_dir + '/credentials/authelia_storage_key length=64 chars=ascii_letters,digits') }}"
+    tacacs_key: "{{ lookup('password', playbook_dir + '/credentials/tacacs_key length=32 chars=ascii_letters,digits') }}"
+    vaultwarden_admin_token: "{{ lookup('password', playbook_dir + '/credentials/vaultwarden_admin_token length=48 chars=ascii_letters,digits') }}"
+
+  pre_tasks:
+    - name: Verificar que la distribución está soportada
+      ansible.builtin.assert:
+        that: ansible_os_family in ['RedHat', 'Debian']
+        fail_msg: "Distribución no soportada: {{ ansible_distribution }}"
+
+  tasks:
+    # ------------------------------------------------------------------
+    # Docker Engine (repositorios oficiales de Docker)
+    # ------------------------------------------------------------------
+    - name: Instalar prerrequisitos (Ubuntu)
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+        state: present
+        update_cache: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Crear directorio de keyrings APT
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+      when: ansible_os_family == 'Debian'
+
+    - name: Descargar clave GPG de Docker (Ubuntu)
+      ansible.builtin.shell: >
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg
+        | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+      args:
+        creates: /etc/apt/keyrings/docker.gpg
+      when: ansible_os_family == 'Debian'
+
+    - name: Añadir repositorio de Docker (Ubuntu)
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [arch={{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}
+          signed-by=/etc/apt/keyrings/docker.gpg]
+          https://download.docker.com/linux/ubuntu
+          {{ ansible_distribution_release }} stable
+        filename: docker
+        state: present
+      when: ansible_os_family == 'Debian'
+
+    - name: Añadir repositorio de Docker (RHEL/Rocky)
+      ansible.builtin.yum_repository:
+        name: docker-ce-stable
+        description: Docker CE Stable
+        baseurl: "https://download.docker.com/linux/centos/{{ ansible_distribution_major_version }}/$basearch/stable"
+        gpgcheck: true
+        gpgkey: https://download.docker.com/linux/centos/gpg
+        enabled: true
+      when: ansible_os_family == 'RedHat'
+
+    - name: Instalar Docker Engine y el plugin de compose
+      ansible.builtin.package:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-compose-plugin
+        state: present
+        update_cache: "{{ ansible_os_family == 'Debian' }}"
+
+    - name: Arrancar y habilitar Docker
+      ansible.builtin.systemd:
+        name: docker
+        state: started
+        enabled: true
+
+    # ------------------------------------------------------------------
+    # Estructura de directorios y archivos compose
+    # ------------------------------------------------------------------
+    - name: Crear directorios de los servicios
+      ansible.builtin.file:
+        path: "{{ docker_root }}/{{ item }}"
+        state: directory
+        mode: "0755"
+      loop: "{{ docker_services }}"
+
+    - name: Copiar archivos docker-compose
+      ansible.builtin.copy:
+        src: "{{ item }}/docker-compose.yml"
+        dest: "{{ docker_root }}/{{ item }}/docker-compose.yml"
+        mode: "0644"
+      loop: "{{ docker_services }}"
+
+    # ------------------------------------------------------------------
+    # Authelia
+    # ------------------------------------------------------------------
+    - name: Configurar Authelia
+      when: "'authelia' in docker_services"
+      block:
+        - name: Crear directorio de configuración de Authelia
+          ansible.builtin.file:
+            path: "{{ docker_root }}/authelia/config"
+            state: directory
+            mode: "0755"
+
+        - name: Instalar configuration.yml de Authelia
+          ansible.builtin.template:
+            src: authelia/configuration.yml.j2
+            dest: "{{ docker_root }}/authelia/config/configuration.yml"
+            mode: "0600"
+          no_log: true
+          notify: Reiniciar Authelia
+
+        - name: Escribir TZ de Authelia
+          ansible.builtin.copy:
+            content: "TZ={{ timezone }}\n"
+            dest: "{{ docker_root }}/authelia/.env"
+            mode: "0644"
+
+        - name: Comprobar si ya existe la base de usuarios de Authelia
+          ansible.builtin.stat:
+            path: "{{ docker_root }}/authelia/config/users_database.yml"
+          register: authelia_users_file
+
+        - name: Generar hash argon2 de la contraseña del admin
+          ansible.builtin.command:
+            argv:
+              - docker
+              - run
+              - --rm
+              - authelia/authelia:4.39
+              - authelia
+              - crypto
+              - hash
+              - generate
+              - argon2
+              - --password
+              - "{{ authelia_admin_password }}"
+          register: authelia_hash_out
+          changed_when: false
+          no_log: true
+          when: not authelia_users_file.stat.exists
+
+        - name: Instalar users_database.yml de Authelia
+          ansible.builtin.template:
+            src: authelia/users_database.yml.j2
+            dest: "{{ docker_root }}/authelia/config/users_database.yml"
+            mode: "0600"
+          vars:
+            authelia_admin_hash: "{{ authelia_hash_out.stdout | regex_search('\\$argon2id\\$\\S+') }}"
+          no_log: true
+          when: not authelia_users_file.stat.exists
+
+    # ------------------------------------------------------------------
+    # TACACS+
+    # ------------------------------------------------------------------
+    - name: Configurar TACACS+
+      when: "'tacacs' in docker_services"
+      block:
+        - name: Crear directorio de configuración de TACACS+
+          ansible.builtin.file:
+            path: "{{ docker_root }}/tacacs/config"
+            state: directory
+            mode: "0755"
+
+        - name: Instalar tac_user.cfg
+          ansible.builtin.template:
+            src: tacacs/tac_user.cfg.j2
+            dest: "{{ docker_root }}/tacacs/config/tac_user.cfg"
+            mode: "0644"
+          no_log: true
+          notify: Reiniciar TACACS+
+
+    # ------------------------------------------------------------------
+    # Vaultwarden y WireGuard (solo variables de entorno)
+    # ------------------------------------------------------------------
+    - name: Instalar .env de Vaultwarden
+      ansible.builtin.template:
+        src: vaultwarden/env.j2
+        dest: "{{ docker_root }}/vaultwarden/.env"
+        mode: "0600"
+      no_log: true
+      when: "'vaultwarden' in docker_services"
+
+    - name: Instalar .env de WireGuard
+      ansible.builtin.template:
+        src: wireguard/env.j2
+        dest: "{{ docker_root }}/wireguard/.env"
+        mode: "0600"
+      when: "'wireguard' in docker_services"
+
+    # ------------------------------------------------------------------
+    # Despliegue
+    # ------------------------------------------------------------------
+    - name: Levantar los servicios con docker compose
+      community.docker.docker_compose_v2:
+        project_src: "{{ docker_root }}/{{ item }}"
+        state: present
+      loop: "{{ docker_services }}"
+
+    - name: Forzar handlers pendientes antes de las comprobaciones
+      ansible.builtin.meta: flush_handlers
+
+    # ------------------------------------------------------------------
+    # Comprobaciones finales
+    # ------------------------------------------------------------------
+    - name: Comprobar que Authelia responde
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9091/api/health"
+        status_code: 200
+      register: authelia_ping
+      retries: 12
+      delay: 5
+      until: authelia_ping.status | default(0) == 200
+      when: "'authelia' in docker_services"
+
+    - name: Comprobar que Vaultwarden responde
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:8222/alive"
+        status_code: 200
+      register: vaultwarden_ping
+      retries: 12
+      delay: 5
+      until: vaultwarden_ping.status | default(0) == 200
+      when: "'vaultwarden' in docker_services"
+
+    - name: Comprobar que TACACS+ escucha en el puerto 49
+      ansible.builtin.wait_for:
+        port: 49
+        host: 127.0.0.1
+        timeout: 60
+      when: "'tacacs' in docker_services"
+
+    - name: Comprobar que la interfaz WireGuard está levantada
+      ansible.builtin.command: docker exec wireguard wg show wg0
+      register: wireguard_check
+      retries: 12
+      delay: 5
+      until: wireguard_check.rc == 0
+      changed_when: false
+      when: "'wireguard' in docker_services"
+
+    - name: Resumen del despliegue
+      ansible.builtin.debug:
+        msg:
+          - "Servicios desplegados en {{ docker_root }}: {{ docker_services | join(', ') }}"
+          - "Authelia:    http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}:9091 (usuario {{ authelia_admin_user }})"
+          - "Vaultwarden: http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}:8222 (admin en /admin, token en credentials/)"
+          - "TACACS+:     {{ ansible_default_ipv4.address | default('127.0.0.1') }}:49 (clave en credentials/tacacs_key)"
+          - "WireGuard:   {{ ansible_default_ipv4.address | default('127.0.0.1') }}:51820/udp (configs de peers en {{ docker_root }}/wireguard/config)"
+
+  handlers:
+    - name: Reiniciar Authelia
+      community.docker.docker_compose_v2:
+        project_src: "{{ docker_root }}/authelia"
+        state: restarted
+
+    - name: Reiniciar TACACS+
+      community.docker.docker_compose_v2:
+        project_src: "{{ docker_root }}/tacacs"
+        state: restarted

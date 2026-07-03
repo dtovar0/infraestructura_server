@@ -1,0 +1,44 @@
+# {{ ansible_managed }}
+# Configuración mínima de Authelia (backend de usuarios en archivo, SQLite local)
+
+theme: auto
+
+server:
+  address: 'tcp://0.0.0.0:9091'
+
+log:
+  level: info
+
+identity_validation:
+  reset_password:
+    jwt_secret: '{{ authelia_jwt_secret }}'
+
+totp:
+  issuer: '{{ authelia_domain }}'
+
+authentication_backend:
+  file:
+    path: /config/users_database.yml
+
+access_control:
+  default_policy: one_factor
+
+session:
+  secret: '{{ authelia_session_secret }}'
+  cookies:
+    - domain: '{{ authelia_domain }}'
+      authelia_url: 'https://auth.{{ authelia_domain }}'
+
+regulation:
+  max_retries: 3
+  find_time: 2m
+  ban_time: 5m
+
+storage:
+  encryption_key: '{{ authelia_storage_key }}'
+  local:
+    path: /config/db.sqlite3
+
+notifier:
+  filesystem:
+    filename: /config/notification.txt

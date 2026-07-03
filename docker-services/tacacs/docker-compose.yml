@@ -1,0 +1,9 @@
+services:
+  tacacs:
+    image: dchidell/docker-tacacs:latest
+    container_name: tacacs
+    restart: unless-stopped
+    ports:
+      - "49:49/tcp"
+    volumes:
+      - ./config/tac_user.cfg:/etc/tac_plus/tac_user.cfg:ro

@@ -12,6 +12,11 @@
   hosts: graylog
   become: true
 
+  # Configuración central: lo definido en ../config.yml prevalece sobre los
+  # valores por defecto de este playbook.
+  vars_files:
+    - "{{ playbook_dir }}/../config.yml"
+
   vars:
     graylog_version: "6.1"            # rama del repo de Graylog (6.1, 6.2, ...)
     mongodb_version: "7.0"

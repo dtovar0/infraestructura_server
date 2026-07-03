@@ -1,0 +1,27 @@
+# {{ ansible_managed }}
+# PowerDNS Authoritative Server — backend MySQL (gmysql)
+
+launch=gmysql
+gmysql-host=127.0.0.1
+gmysql-port=3306
+gmysql-dbname={{ pdns_db_name }}
+gmysql-user={{ pdns_db_user }}
+gmysql-password={{ pdns_db_password }}
+gmysql-dnssec=yes
+
+# El autoritativo escucha solo en loopback; el recursor (puerto 53) le
+# reenvía las consultas de las zonas locales.
+local-address={{ pdns_auth_address }}:{{ pdns_auth_port }}
+
+setuid=pdns
+setgid=pdns
+
+# API HTTP (la usa Poweradmin y sirve para automatización)
+api=yes
+api-key={{ pdns_api_key }}
+webserver=yes
+webserver-address=127.0.0.1
+webserver-port={{ pdns_api_port }}
+webserver-allow-from=127.0.0.1
+
+security-poll-suffix=

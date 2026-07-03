@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+# PowerDNS Recursor (formato clásico, usado por las versiones 4.x)
+
+local-address={{ recursor_listen_address }}
+local-port=53
+
+allow-from={{ recursor_allow_from | join(', ') }}
+
+# Las zonas autoritativas locales se reenvían al PowerDNS Authoritative
+forward-zones={% for zone in pdns_zones %}{{ zone }}=127.0.0.1:{{ pdns_auth_port }}{% if not loop.last %}, {% endif %}{% endfor %}
+
+quiet=yes

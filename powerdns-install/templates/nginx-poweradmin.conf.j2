@@ -1,0 +1,27 @@
+# {{ ansible_managed }}
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+
+    server_name _;
+
+    root /var/www/poweradmin;
+    index index.php;
+
+    location / {
+        try_files $uri $uri/ /index.php$is_args$args;
+    }
+
+    location ~ \.php$ {
+        try_files $uri =404;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_index index.php;
+        fastcgi_pass unix:{{ php_fpm_socket }};
+    }
+
+    # Directorios internos que no deben servirse
+    location ~ ^/(config|sql|vendor|lib|tests|install)/ {
+        deny all;
+    }
+}
