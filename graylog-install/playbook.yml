@@ -1,0 +1,291 @@
+---
+# Instalación local de Graylog (MongoDB + OpenSearch + graylog-server)
+# Soporta: RHEL/Rocky 8-9 y Ubuntu Server 22.04/24.04
+#
+# Uso:
+#   ansible-playbook -i inventory.ini playbook.yml -K
+#
+# La contraseña del usuario "admin" de la web se define en graylog_root_password
+# (cámbiala con -e graylog_root_password='MiPassword').
+
+- name: Instalar Graylog en local (RHEL/Rocky y Ubuntu)
+  hosts: graylog
+  become: true
+
+  vars:
+    graylog_version: "6.1"            # rama del repo de Graylog (6.1, 6.2, ...)
+    mongodb_version: "7.0"
+    opensearch_heap: "1g"             # ajusta según la RAM disponible
+    graylog_root_password: "admin"    # contraseña del usuario admin de la web
+    graylog_http_bind: "0.0.0.0:9000"
+    opensearch_admin_password: "Graylog#Local2026"  # exigida por el paquete >=2.12 aunque la seguridad se desactive
+    # Secreto de Graylog: se genera una vez y se guarda en ./credentials/ en la
+    # máquina de control para que el playbook sea idempotente.
+    graylog_password_secret: "{{ lookup('password', playbook_dir + '/credentials/graylog_password_secret length=96 chars=ascii_letters,digits') }}"
+
+  pre_tasks:
+    - name: Verificar que la distribución está soportada
+      ansible.builtin.assert:
+        that: ansible_os_family in ['RedHat', 'Debian']
+        fail_msg: "Distribución no soportada: {{ ansible_distribution }}"
+
+  tasks:
+    # ------------------------------------------------------------------
+    # Prerrequisitos comunes
+    # ------------------------------------------------------------------
+    - name: Instalar prerrequisitos (Ubuntu)
+      ansible.builtin.apt:
+        name:
+          - gnupg
+          - curl
+          - ca-certificates
+          - apt-transport-https
+        state: present
+        update_cache: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Instalar prerrequisitos (RHEL/Rocky)
+      ansible.builtin.dnf:
+        name:
+          - curl
+          - gnupg2
+        state: present
+      when: ansible_os_family == 'RedHat'
+
+    - name: Ajustar vm.max_map_count para OpenSearch
+      ansible.posix.sysctl:
+        name: vm.max_map_count
+        value: "262144"
+        sysctl_set: true
+        state: present
+        reload: true
+
+    - name: Crear directorio de keyrings APT
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+      when: ansible_os_family == 'Debian'
+
+    # ------------------------------------------------------------------
+    # MongoDB
+    # ------------------------------------------------------------------
+    - name: Descargar clave GPG de MongoDB (Ubuntu)
+      ansible.builtin.shell: >
+        curl -fsSL https://www.mongodb.org/static/pgp/server-{{ mongodb_version }}.asc
+        | gpg --dearmor -o /etc/apt/keyrings/mongodb-{{ mongodb_version }}.gpg
+      args:
+        creates: /etc/apt/keyrings/mongodb-{{ mongodb_version }}.gpg
+      when: ansible_os_family == 'Debian'
+
+    - name: Añadir repositorio de MongoDB (Ubuntu)
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [signed-by=/etc/apt/keyrings/mongodb-{{ mongodb_version }}.gpg]
+          https://repo.mongodb.org/apt/ubuntu
+          {{ ansible_distribution_release }}/mongodb-org/{{ mongodb_version }} multiverse
+        filename: mongodb-org-{{ mongodb_version }}
+        state: present
+      when: ansible_os_family == 'Debian'
+
+    - name: Añadir repositorio de MongoDB (RHEL/Rocky)
+      ansible.builtin.yum_repository:
+        name: mongodb-org-{{ mongodb_version }}
+        description: MongoDB Repository
+        baseurl: "https://repo.mongodb.org/yum/redhat/{{ ansible_distribution_major_version }}/mongodb-org/{{ mongodb_version }}/x86_64/"
+        gpgcheck: true
+        gpgkey: "https://www.mongodb.org/static/pgp/server-{{ mongodb_version }}.asc"
+        enabled: true
+      when: ansible_os_family == 'RedHat'
+
+    - name: Instalar MongoDB
+      ansible.builtin.package:
+        name: mongodb-org
+        state: present
+        update_cache: "{{ ansible_os_family == 'Debian' }}"
+
+    - name: Arrancar y habilitar MongoDB
+      ansible.builtin.systemd:
+        name: mongod
+        state: started
+        enabled: true
+        daemon_reload: true
+
+    # ------------------------------------------------------------------
+    # OpenSearch
+    # ------------------------------------------------------------------
+    - name: Descargar clave GPG de OpenSearch (Ubuntu)
+      ansible.builtin.shell: >
+        curl -fsSL https://artifacts.opensearch.org/publickeys/opensearch.pgp
+        | gpg --dearmor -o /etc/apt/keyrings/opensearch.gpg
+      args:
+        creates: /etc/apt/keyrings/opensearch.gpg
+      when: ansible_os_family == 'Debian'
+
+    - name: Añadir repositorio de OpenSearch (Ubuntu)
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [signed-by=/etc/apt/keyrings/opensearch.gpg]
+          https://artifacts.opensearch.org/releases/bundle/opensearch/2.x/apt stable main
+        filename: opensearch-2.x
+        state: present
+      when: ansible_os_family == 'Debian'
+
+    - name: Añadir repositorio de OpenSearch (RHEL/Rocky)
+      ansible.builtin.yum_repository:
+        name: opensearch-2.x
+        description: OpenSearch 2.x Repository
+        baseurl: "https://artifacts.opensearch.org/releases/bundle/opensearch/2.x/yum"
+        gpgcheck: true
+        gpgkey: "https://artifacts.opensearch.org/publickeys/opensearch.pgp"
+        enabled: true
+      when: ansible_os_family == 'RedHat'
+
+    - name: Instalar OpenSearch
+      ansible.builtin.package:
+        name: opensearch
+        state: present
+        update_cache: "{{ ansible_os_family == 'Debian' }}"
+      environment:
+        # Requerida por el instalador desde OpenSearch 2.12, aunque después
+        # desactivemos el plugin de seguridad.
+        OPENSEARCH_INITIAL_ADMIN_PASSWORD: "{{ opensearch_admin_password }}"
+
+    - name: Configurar OpenSearch para Graylog
+      ansible.builtin.template:
+        src: templates/opensearch.yml.j2
+        dest: /etc/opensearch/opensearch.yml
+        owner: root
+        group: opensearch
+        mode: "0640"
+      notify: Reiniciar OpenSearch
+
+    - name: Fijar heap de la JVM de OpenSearch
+      ansible.builtin.copy:
+        dest: /etc/opensearch/jvm.options.d/graylog.options
+        content: |
+          -Xms{{ opensearch_heap }}
+          -Xmx{{ opensearch_heap }}
+        owner: root
+        group: opensearch
+        mode: "0640"
+      notify: Reiniciar OpenSearch
+
+    - name: Arrancar y habilitar OpenSearch
+      ansible.builtin.systemd:
+        name: opensearch
+        state: started
+        enabled: true
+        daemon_reload: true
+
+    - name: Forzar handlers pendientes antes de comprobar OpenSearch
+      ansible.builtin.meta: flush_handlers
+
+    - name: Esperar a que OpenSearch responda en el puerto 9200
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9200
+        status_code: 200
+      register: opensearch_ping
+      retries: 30
+      delay: 5
+      until: opensearch_ping.status == 200
+
+    # ------------------------------------------------------------------
+    # Graylog
+    # ------------------------------------------------------------------
+    - name: Instalar repositorio de Graylog (Ubuntu)
+      ansible.builtin.apt:
+        deb: "https://packages.graylog2.org/repo/packages/graylog-{{ graylog_version }}-repository_latest.deb"
+      when: ansible_os_family == 'Debian'
+
+    - name: Instalar repositorio de Graylog (RHEL/Rocky)
+      ansible.builtin.dnf:
+        name: "https://packages.graylog2.org/repo/packages/graylog-{{ graylog_version }}-repository_latest.rpm"
+        state: present
+        disable_gpg_check: true
+      when: ansible_os_family == 'RedHat'
+
+    - name: Instalar graylog-server
+      ansible.builtin.package:
+        name: graylog-server
+        state: present
+        update_cache: "{{ ansible_os_family == 'Debian' }}"
+
+    - name: Configurar server.conf de Graylog
+      ansible.builtin.lineinfile:
+        path: /etc/graylog/server/server.conf
+        regexp: "^#?\\s*{{ item.key }}\\s*="
+        line: "{{ item.key }} = {{ item.value }}"
+      loop:
+        - { key: password_secret, value: "{{ graylog_password_secret }}" }
+        - { key: root_password_sha2, value: "{{ graylog_root_password | hash('sha256') }}" }
+        - { key: http_bind_address, value: "{{ graylog_http_bind }}" }
+        - { key: elasticsearch_hosts, value: "http://127.0.0.1:9200" }
+      loop_control:
+        label: "{{ item.key }}"
+      no_log: true
+      notify: Reiniciar Graylog
+
+    - name: Arrancar y habilitar graylog-server
+      ansible.builtin.systemd:
+        name: graylog-server
+        state: started
+        enabled: true
+        daemon_reload: true
+
+    - name: Forzar handlers pendientes antes de comprobar Graylog
+      ansible.builtin.meta: flush_handlers
+
+    # ------------------------------------------------------------------
+    # Firewall (solo si firewalld/ufw ya están activos)
+    # ------------------------------------------------------------------
+    - name: Recopilar estado de los servicios
+      ansible.builtin.service_facts:
+
+    - name: Abrir puerto 9000/tcp en firewalld (RHEL/Rocky)
+      ansible.posix.firewalld:
+        port: 9000/tcp
+        permanent: true
+        immediate: true
+        state: enabled
+      when:
+        - ansible_os_family == 'RedHat'
+        - "'firewalld.service' in ansible_facts.services | default({})"
+        - ansible_facts.services['firewalld.service'].state == 'running'
+
+    - name: Abrir puerto 9000/tcp en ufw (Ubuntu)
+      community.general.ufw:
+        rule: allow
+        port: "9000"
+        proto: tcp
+      when:
+        - ansible_os_family == 'Debian'
+        - "'ufw.service' in ansible_facts.services | default({})"
+        - ansible_facts.services['ufw.service'].state == 'running'
+
+    - name: Esperar a que la interfaz web de Graylog responda
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9000/api/system/lbstatus"
+        status_code: 200
+      register: graylog_ping
+      retries: 60
+      delay: 5
+      until: graylog_ping.status == 200
+
+    - name: Resumen de la instalación
+      ansible.builtin.debug:
+        msg:
+          - "Graylog instalado correctamente."
+          - "URL: http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}:9000"
+          - "Usuario: admin / Contraseña: la definida en graylog_root_password"
+
+  handlers:
+    - name: Reiniciar OpenSearch
+      ansible.builtin.systemd:
+        name: opensearch
+        state: restarted
+
+    - name: Reiniciar Graylog
+      ansible.builtin.systemd:
+        name: graylog-server
+        state: restarted
