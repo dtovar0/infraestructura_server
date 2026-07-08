@@ -45,3 +45,16 @@ sudo ./07-graylog/install.sh
 sudo ./08-docker-services/install.sh
 sudo ./09-dns/install.sh            # o: sudo ./09-dns/install.sh midominio.local
 ```
+
+O todo de una vez con `install_all.sh`:
+
+```bash
+sudo ./install_all.sh                     # dominio por defecto: prueba.local
+sudo ./install_all.sh midominio.com       # con dominio propio
+sudo ./install_all.sh midominio.com --skip-step zabbix --skip-docker wireguard
+```
+
+- `--skip-step <paso>` omite un paso completo; acepta el nombre corto o la
+  carpeta (`zabbix` o `04-zabbix`). Repetible.
+- `--skip-docker <servicio>` omite un servicio del paso 08
+  (`authelia`, `tacacs`, `vaultwarden`, `wireguard`). Repetible.
