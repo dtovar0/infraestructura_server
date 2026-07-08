@@ -1,0 +1,43 @@
+# Archivo administrado por Ansible.
+location = /pandora {
+    return 301 /pandora_console/;
+}
+
+location = /pandora_console {
+    return 301 /pandora_console/;
+}
+
+# "^~" evita que los location regex a nivel de servidor (p. ej. el
+# /etc/nginx/default.d/php.conf que instala el paquete php-fpm) capturen
+# las URL de la consola.
+location ^~ /pandora_console/ {
+    root {{ pandora_www_dir }};
+    index index.php;
+    try_files $uri $uri/ /pandora_console/index.php?$query_string;
+
+    # No servir la configuración ni ejecutar PHP subido como adjunto
+    # (include/ sí se sirve: contiene los estilos y scripts de la consola).
+    location = /pandora_console/include/config.php {
+        deny all;
+        return 404;
+    }
+
+    location ~ ^/pandora_console/attachment/.*\.php$ {
+        deny all;
+        return 404;
+    }
+
+    location ~ \.php$ {
+        try_files $uri =404;
+        include fastcgi_params;
+        # La consola construye las URL de estilos e imágenes con
+        # SERVER_NAME (ui_get_full_url). fastcgi_params lo llena con
+        # $server_name, que en el server por defecto es "_" y rompe todos
+        # los recursos estáticos; debe ser el host que pidió el navegador.
+        fastcgi_param SERVER_NAME $host;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_read_timeout 300;
+        fastcgi_pass unix:/run/php-fpm/www.sock;
+    }
+}

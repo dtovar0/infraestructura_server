@@ -30,6 +30,8 @@
     # de control para que el playbook sea idempotente.
     netbox_db_password: "{{ lookup('password', playbook_dir + '/credentials/netbox_db_password length=32 chars=ascii_letters,digits') }}"
     netbox_secret_key: "{{ lookup('password', playbook_dir + '/credentials/netbox_secret_key length=60 chars=ascii_letters,digits') }}"
+    # Pepper de tokens API v2 (NetBox >= 4.4): mínimo 50 caracteres.
+    netbox_token_pepper: "{{ lookup('password', playbook_dir + '/credentials/netbox_token_pepper length=64 chars=ascii_letters,digits') }}"
     # SSO con Authelia (se activa con sso_enabled en ../config.yml). El client
     # secret se comparte con docker-services vía credentials/ de la raíz.
     sso_enabled: false
@@ -54,7 +56,6 @@
         name:
           - postgresql
           - redis-server
-          - nginx
           - python3-psycopg2
           - software-properties-common
           - build-essential
@@ -106,7 +107,6 @@
         name:
           - postgresql-server
           - redis
-          - nginx
           - python3.12
           - python3.12-devel
           - python3-psycopg2
@@ -225,13 +225,18 @@
         path: "{{ netbox_home }}/venv/bin/python"
       register: netbox_venv
 
-    - name: Ejecutar upgrade.sh (venv, dependencias, migraciones, estáticos)
+    - name: Ejecutar upgrade.sh con supervisión (máximo 30 minutos)
       ansible.builtin.command: /opt/netbox/upgrade.sh
       args:
         chdir: /opt/netbox
       environment:
         PYTHON: "{{ netbox_python }}"
+        PIP_DISABLE_PIP_VERSION_CHECK: "1"
+        PIP_DEFAULT_TIMEOUT: "60"
+        PIP_RETRIES: "3"
       when: netbox_extracted is changed or not netbox_venv.stat.exists
+      async: 1800
+      poll: 10
       register: netbox_upgrade
       changed_when: true
       notify: Reiniciar NetBox
@@ -247,15 +252,32 @@
         - reports
         - scripts
 
-    - name: Crear superusuario de NetBox
-      ansible.builtin.command: /opt/netbox/venv/bin/python manage.py createsuperuser --noinput --username {{ netbox_admin_user }} --email {{ netbox_admin_email }}
+    - name: Crear o actualizar superusuario de NetBox
+      ansible.builtin.command:
+        argv:
+          - /opt/netbox/venv/bin/python
+          - manage.py
+          - shell
+          - -c
+          - >-
+            import os;
+            from django.contrib.auth import get_user_model;
+            User = get_user_model();
+            user, created = User.objects.get_or_create(username=os.environ['NETBOX_ADMIN_USER']);
+            user.email = os.environ['NETBOX_ADMIN_EMAIL'];
+            user.is_staff = True;
+            user.is_superuser = True;
+            user.is_active = True;
+            user.set_password(os.environ['NETBOX_ADMIN_PASSWORD']);
+            user.save()
       args:
         chdir: /opt/netbox/netbox
       environment:
-        DJANGO_SUPERUSER_PASSWORD: "{{ netbox_admin_password }}"
+        NETBOX_ADMIN_USER: "{{ netbox_admin_user }}"
+        NETBOX_ADMIN_EMAIL: "{{ netbox_admin_email }}"
+        NETBOX_ADMIN_PASSWORD: "{{ netbox_admin_password }}"
       register: netbox_superuser
-      changed_when: netbox_superuser.rc == 0
-      failed_when: netbox_superuser.rc != 0 and 'already taken' not in netbox_superuser.stderr
+      changed_when: true
       no_log: true
 
     - name: Instalar unidades systemd de NetBox
@@ -280,47 +302,9 @@
         - netbox-rq
 
     # ------------------------------------------------------------------
-    # nginx
-    # ------------------------------------------------------------------
-    - name: Quitar default_server del server por defecto de nginx (RHEL/Rocky)
-      ansible.builtin.replace:
-        path: /etc/nginx/nginx.conf
-        regexp: '(listen\s+(?:\[::\]:)?80)\s+default_server(;)'
-        replace: '\1\2'
-      when: ansible_os_family == 'RedHat'
-      notify: Reiniciar nginx
-
-    - name: Instalar configuración de nginx (RHEL/Rocky)
-      ansible.builtin.template:
-        src: templates/nginx-netbox.conf.j2
-        dest: /etc/nginx/conf.d/netbox.conf
-        mode: "0644"
-      when: ansible_os_family == 'RedHat'
-      notify: Reiniciar nginx
-
-    - name: Instalar configuración de nginx (Ubuntu)
-      ansible.builtin.template:
-        src: templates/nginx-netbox.conf.j2
-        dest: /etc/nginx/sites-available/netbox
-        mode: "0644"
-      when: ansible_os_family == 'Debian'
-      notify: Reiniciar nginx
-
-    - name: Activar sitio de NetBox y quitar el default (Ubuntu)
-      ansible.builtin.file:
-        src: "{{ item.src | default(omit) }}"
-        path: "{{ item.path }}"
-        state: "{{ item.state }}"
-      loop:
-        - { path: /etc/nginx/sites-enabled/default, state: absent }
-        - { src: /etc/nginx/sites-available/netbox, path: /etc/nginx/sites-enabled/netbox, state: link }
-      when: ansible_os_family == 'Debian'
-      notify: Reiniciar nginx
-
-    # ------------------------------------------------------------------
     # SELinux (RHEL/Rocky)
     # ------------------------------------------------------------------
-    - name: Permitir a nginx conectar con gunicorn (SELinux)
+    - name: Permitir al reverse proxy conectar con gunicorn (SELinux)
       ansible.posix.seboolean:
         name: httpd_can_network_connect
         state: true
@@ -329,7 +313,7 @@
         - ansible_os_family == 'RedHat'
         - ansible_selinux.status | default('disabled') == 'enabled'
 
-    - name: Etiquetar los estáticos de NetBox para nginx (SELinux)
+    - name: Etiquetar los estáticos de NetBox para el servidor web (SELinux)
       community.general.sefcontext:
         target: "/opt/netbox[^/]*/netbox/static(/.*)?"
         setype: httpd_sys_content_t
@@ -342,12 +326,6 @@
     - name: Aplicar contexto SELinux a los estáticos
       ansible.builtin.command: restorecon -R {{ netbox_home }}/netbox/static
       when: netbox_sefcontext is changed
-
-    - name: Arrancar y habilitar nginx
-      ansible.builtin.systemd:
-        name: nginx
-        state: started
-        enabled: true
 
     - name: Forzar handlers pendientes antes de comprobar NetBox
       ansible.builtin.meta: flush_handlers
@@ -379,15 +357,6 @@
         - "'ufw.service' in ansible_facts.services | default({})"
         - ansible_facts.services['ufw.service'].state == 'running'
 
-    - name: Esperar a que la interfaz web de NetBox responda
-      ansible.builtin.uri:
-        url: "http://127.0.0.1/login/"
-        status_code: 200
-      register: netbox_ping
-      retries: 30
-      delay: 5
-      until: netbox_ping.status | default(0) == 200
-
     - name: Resumen de la instalación
       ansible.builtin.debug:
         msg:
@@ -409,8 +378,3 @@
       loop:
         - netbox
         - netbox-rq
-
-    - name: Reiniciar nginx
-      ansible.builtin.systemd:
-        name: nginx
-        state: restarted

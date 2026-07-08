@@ -1,0 +1,5 @@
+- import_playbook: ../../reinstall.yml
+  vars: { reinstall_target: zabbix }
+- import_playbook: ../../../zabbix-install/playbook.yml
+- import_playbook: ../../validate.yml
+  vars: { validation_target: zabbix }

@@ -1,0 +1,20 @@
+# {{ ansible_managed }}
+{% set cacti_root = cacti_install_root | default('/var/www') + '/cacti' %}
+<VirtualHost *:80>
+    ServerName {{ service_hostnames.cacti }}
+    DocumentRoot {{ cacti_root }}
+    # La aplicación vive bajo /cacti (url_path por defecto del paquete)
+    RedirectMatch ^/$ /cacti/
+    Alias /cacti {{ cacti_root }}
+    DirectoryIndex index.php
+    <Directory {{ cacti_root }}>
+        Require all granted
+        AllowOverride All
+    </Directory>
+    <DirectoryMatch "{{ cacti_root }}/(install|cli|log|resource|scripts)">
+        Require all denied
+    </DirectoryMatch>
+    <FilesMatch "\.php$">
+        SetHandler "proxy:unix:{{ _php_fpm_socket }}|fcgi://localhost/"
+    </FilesMatch>
+</VirtualHost>

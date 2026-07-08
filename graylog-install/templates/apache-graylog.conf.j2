@@ -1,0 +1,6 @@
+<VirtualHost *:80>
+    ServerName {{ service_hostnames.graylog }}
+    ProxyPreserveHost On
+    ProxyPass / http://127.0.0.1:9000/
+    ProxyPassReverse / http://127.0.0.1:9000/
+</VirtualHost>

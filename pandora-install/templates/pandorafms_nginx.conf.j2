@@ -1,0 +1,42 @@
+# {{ ansible_managed }}
+# nginx configuration for Pandora Open Console
+
+server {
+    listen 80;
+    server_name {{ service_hostnames.pandora }};
+
+    root /var/www/html;
+    index index.php index.html;
+
+    # La aplicación vive bajo /pandora_console
+    location = / {
+        return 302 /pandora_console/;
+    }
+
+    location /pandora_console {
+        try_files $uri $uri/ /pandora_console/index.php?$query_string;
+    }
+
+    location ~ \.php$ {
+        fastcgi_pass unix:{{ _php_fpm_socket }};
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        include fastcgi_params;
+        fastcgi_read_timeout 300;
+    }
+
+    location ~ /\.ht {
+        deny all;
+    }
+
+    # No servir la configuración ni ejecutar PHP subido como adjunto
+    # (include/ sí se sirve: contiene los estilos y scripts de la consola)
+    location = /pandora_console/include/config.php {
+        deny all;
+        return 404;
+    }
+    location ~ ^/pandora_console/attachment/.*\.php$ {
+        deny all;
+        return 404;
+    }
+}

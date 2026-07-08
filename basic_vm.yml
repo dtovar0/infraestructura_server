@@ -1,0 +1,96 @@
+- name: Basic VM creation with Fedora installation
+  hosts: localhost
+  vars:
+    name_vm: pdn-slave
+    mac: "00:00:00:00"
+
+
+  tasks:
+  - name: Create a basic Fedora VM
+    community.libvirt.virt_install:
+      name: "{{ name_vm }}"
+      memory: 4096
+      vcpus: 4
+      disks:
+        - size: 40
+          format: qcow2
+      location: /home/dtovar/Descargas/Rocky-9.8-x86_64-minimal.iso
+      extra_args: "inst.ks=http://192.168.122.1:81/centos.ks" # <-- kickstart file
+      graphics:
+        type: spice
+      networks:
+        - network: default
+
+  - name: Get current VM XML
+    community.libvirt.virt:
+      command: get_xml
+      name: "{{ name_vm }}"
+    register: vm_xml
+
+#  - name: modify interface
+#    community.libvirt.virt:
+#      name: "{{ name_vm }}"
+#      command: define
+#      xml: |
+#        <interface type='network'>
+#          <mac address='52:54:00:4a:0f:40'/>
+#          <source network='default' portid='f4f1c3a3-f50d-4e6d-8ed2-bdcf0a30c10e' bridge='virbr0'/>
+#          <target dev='vnet5'/>
+#          <model type='virtio'/>
+#          <alias name='net0'/>
+#          <address type='pci' domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+#        </interface>
+
+  - name: List interfaces
+    community.libvirt.virt:
+      name: "{{ name_vm }}"
+      command: get_interfaces
+    register: vm_iface
+  
+  - name: Print interfaces
+    debug: 
+      var: vm_xml
+
+  - name: Print interfaces
+    debug: 
+      var: vm_iface
+
+  #- name: "Apagando VM"
+  #  community.libvirt.virt:
+  #    command: destroy
+  #    name: "{{ name_vm }}"
+  #    force: true
+  
+  # Buscar el path del
+  #- name: Recreate existing VM with new configuration
+  #  community.libvirt.virt_install:
+  #    name: "{{ name_vm }}"
+  #    state: present
+  #    recreate: true
+  #    memory: 4096
+  #    vcpus: 4
+  #    disks:
+  #      - size: 40
+  #    osinfo:
+  #      name: centos7
+  #    cdrom: /home/dtovar/Descargas/Rocky-9.6-x86_64-dvd.iso
+  #    networks:
+  #      - network: default
+  #      - network: default
+
+  - name: List interfaces
+    community.libvirt.virt:
+      name: "{{ name_vm }}"
+      command: get_interfaces
+    register: vm_iface
+
+  - name: Print interfaces
+    debug: 
+      var: vm_iface
+
+  #- name: "Forzar borrado VM"
+  #  community.libvirt.virt:
+  #    command: undefine
+  #    name: "{{ name_vm }}"
+  #    force: true
+  #    flags: managed_save

@@ -1,0 +1,363 @@
+---
+# Instalación de Cacti 1.2.x desde el tarball oficial
+# (SNMP + RRDTool + nginx/Apache + PHP-FPM + MariaDB)
+# Soporta: RHEL/Rocky 8-9 y Ubuntu Server 22.04/24.04
+#
+# Uso:
+#   ansible-playbook -i inventory.ini playbook.yml -K
+
+- name: Instalar Cacti
+  hosts: cacti
+  become: true
+
+  vars_files:
+    - "{{ playbook_dir }}/../config.yml"
+
+  vars:
+    cacti_db_name: cacti
+    cacti_db_user: cacti
+    cacti_admin_password: "admin"
+    cacti_db_password: "{{ lookup('password', playbook_dir + '/credentials/cacti_db_password length=32 chars=ascii_letters,digits') }}"
+    cacti_version: "1.2.31"
+    cacti_download_url: "https://files.cacti.net/cacti/linux/cacti-{{ cacti_version }}.tar.gz"
+    cacti_archive: "/var/cache/cacti-{{ cacti_version }}.tar.gz"
+    cacti_install_root: /var/www
+
+    _mysql_socket: "{{ '/var/run/mysqld/mysqld.sock' if ansible_os_family == 'Debian' else '/var/lib/mysql/mysql.sock' }}"
+    _php_version: "{{ '8.2' if ansible_os_family == 'Debian' and ansible_distribution_version is version('24.04', '<') else '8.3' }}"
+    _php_fpm_service: "{{ 'php' + _php_version + '-fpm' if ansible_os_family == 'Debian' else 'php-fpm' }}"
+    _php_fpm_socket: "{{ '/run/php/php' + _php_version + '-fpm.sock' if ansible_os_family == 'Debian' else '/run/php-fpm/www.sock' }}"
+    _cacti_path: "{{ cacti_install_root }}/cacti"
+    _cacti_release_path: "{{ cacti_install_root }}/cacti-{{ cacti_version }}"
+    _web_user: "{{ 'www-data' if ansible_os_family == 'Debian' else 'apache' }}"
+
+  pre_tasks:
+    - name: Verificar que la distribución está soportada
+      ansible.builtin.assert:
+        that: ansible_os_family in ['RedHat', 'Debian']
+        fail_msg: "Distribución no soportada: {{ ansible_distribution }}"
+
+  tasks:
+    # ------------------------------------------------------------------
+    # Repositorios
+    # ------------------------------------------------------------------
+    - name: Instalar EPEL (RHEL/Rocky)
+      ansible.builtin.dnf:
+        name: epel-release
+        state: present
+      when: ansible_os_family == 'RedHat'
+
+    # ------------------------------------------------------------------
+    # Paquetes
+    # ------------------------------------------------------------------
+    - name: Instalar dependencias de Cacti (Ubuntu)
+      ansible.builtin.apt:
+        name:
+          - rrdtool
+          - snmp
+          - snmpd
+          - python3-pymysql
+          - acl
+        state: present
+        update_cache: true
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+      when: ansible_os_family == 'Debian'
+
+    - name: Instalar dependencias de Cacti (RHEL/Rocky)
+      ansible.builtin.dnf:
+        name:
+          - rrdtool
+          - net-snmp
+          - net-snmp-utils
+          - python3-PyMySQL
+          - acl
+          - policycoreutils-python-utils
+        state: present
+      when: ansible_os_family == 'RedHat'
+
+    # ------------------------------------------------------------------
+    # Cacti desde la publicación oficial
+    # ------------------------------------------------------------------
+    - name: Crear directorio de instalación de Cacti
+      ansible.builtin.file:
+        path: "{{ cacti_install_root }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Descargar el tarball oficial de Cacti
+      ansible.builtin.get_url:
+        url: "{{ cacti_download_url }}"
+        dest: "{{ cacti_archive }}"
+        mode: "0644"
+
+    - name: Extraer Cacti
+      ansible.builtin.unarchive:
+        src: "{{ cacti_archive }}"
+        dest: "{{ cacti_install_root }}"
+        remote_src: true
+        creates: "{{ _cacti_release_path }}/index.php"
+
+    - name: Publicar la versión instalada en una ruta estable
+      ansible.builtin.file:
+        src: "{{ _cacti_release_path }}"
+        dest: "{{ _cacti_path }}"
+        state: link
+        force: true
+
+    - name: Permitir que Cacti escriba sus datos de ejecución
+      ansible.builtin.file:
+        path: "{{ _cacti_release_path }}/{{ item }}"
+        state: directory
+        owner: "{{ _web_user }}"
+        group: "{{ _web_user }}"
+        mode: "0775"
+        recurse: true
+      loop:
+        - cache
+        - log
+        - rra
+        - resource
+
+    # ------------------------------------------------------------------
+    # MariaDB
+    # ------------------------------------------------------------------
+    - name: Comprobar que MariaDB compartido está disponible
+      ansible.builtin.wait_for:
+        path: "{{ _mysql_socket }}"
+        timeout: 10
+
+    - name: Configurar MariaDB para Cacti (innodb settings)
+      ansible.builtin.copy:
+        dest: /etc/mysql/mariadb.conf.d/99-cacti.cnf
+        content: |
+          # Ajustes recomendados para Cacti
+          [mysqld]
+          innodb_file_per_table = ON
+          innodb_buffer_pool_size = 512M
+          innodb_flush_log_at_timeout = 3
+          innodb_read_io_threads = 32
+          innodb_write_io_threads = 16
+          innodb_io_capacity = 5000
+          innodb_io_capacity_max = 10000
+          max_heap_table_size = 128M
+          tmp_table_size = 128M
+          join_buffer_size = 128M
+          sort_buffer_size = 4M
+          collation-server = utf8mb4_unicode_ci
+          character-set-server = utf8mb4
+          max_allowed_packet = 64M
+        mode: "0644"
+      when: ansible_os_family == 'Debian'
+      notify: Reiniciar MariaDB
+
+    - name: Configurar MariaDB para Cacti (RHEL/Rocky)
+      ansible.builtin.copy:
+        dest: /etc/my.cnf.d/cacti.cnf
+        content: |
+          [mysqld]
+          innodb_file_per_table = ON
+          innodb_buffer_pool_size = 512M
+          innodb_flush_log_at_timeout = 3
+          innodb_read_io_threads = 32
+          innodb_write_io_threads = 16
+          innodb_io_capacity = 5000
+          innodb_io_capacity_max = 10000
+          max_heap_table_size = 128M
+          tmp_table_size = 128M
+          join_buffer_size = 128M
+          sort_buffer_size = 4M
+          collation-server = utf8mb4_unicode_ci
+          character-set-server = utf8mb4
+          max_allowed_packet = 64M
+        mode: "0644"
+      when: ansible_os_family == 'RedHat'
+      notify: Reiniciar MariaDB
+
+    - name: Aplicar cambios de MariaDB
+      ansible.builtin.meta: flush_handlers
+
+    - name: Importar mysql_test_data_timezone (Cacti lo requiere)
+      ansible.builtin.shell: |
+        mysql_tzinfo_to_sql /usr/share/zoneinfo | mysql -u root mysql 2>/dev/null || true
+      changed_when: false
+
+    - name: Crear base de datos de Cacti
+      community.mysql.mysql_db:
+        name: "{{ cacti_db_name }}"
+        encoding: utf8mb4
+        collation: utf8mb4_unicode_ci
+        state: present
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+
+    - name: Crear usuario de Cacti y otorgar permisos
+      community.mysql.mysql_user:
+        name: "{{ cacti_db_user }}"
+        password: "{{ cacti_db_password }}"
+        host: localhost
+        priv: "{{ cacti_db_name }}.*:ALL/mysql.time_zone_name:SELECT"
+        append_privs: true
+        state: present
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      no_log: true
+
+    - name: Comprobar si el esquema ya está cargado
+      community.mysql.mysql_query:
+        login_db: "{{ cacti_db_name }}"
+        query: "SHOW TABLES LIKE 'host'"
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      register: cacti_schema_check
+
+    - name: Cargar esquema de Cacti
+      community.mysql.mysql_db:
+        name: "{{ cacti_db_name }}"
+        state: import
+        target: "{{ _cacti_path }}/cacti.sql"
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      when:
+        - cacti_schema_check.rowcount[0] == 0
+
+    - name: Seleccionar el poller PHP nativo de Cacti
+      community.mysql.mysql_query:
+        login_db: "{{ cacti_db_name }}"
+        query: "UPDATE settings SET value = '0' WHERE name = 'poller_type'"
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      no_log: true
+
+    - name: Generar hash de la contraseña administrativa de Cacti
+      ansible.builtin.command:
+        argv:
+          - php
+          - -r
+          - "echo password_hash($argv[1], PASSWORD_DEFAULT);"
+          - "{{ cacti_admin_password }}"
+      register: cacti_admin_hash
+      changed_when: false
+      no_log: true
+
+    - name: Aplicar contraseña administrativa de Cacti
+      community.mysql.mysql_query:
+        login_db: "{{ cacti_db_name }}"
+        query: "UPDATE user_auth SET password = %s, must_change_password = '' WHERE username = 'admin'"
+        positional_args:
+          - "{{ cacti_admin_hash.stdout }}"
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      no_log: true
+
+
+    # ------------------------------------------------------------------
+    # Configuración de Cacti
+    # ------------------------------------------------------------------
+    - name: Configurar config.php de Cacti
+      ansible.builtin.template:
+        src: templates/cacti_config.php.j2
+        dest: "{{ _cacti_path }}/include/config.php"
+        owner: root
+        group: "{{ _web_user }}"
+        mode: "0640"
+      no_log: true
+
+    # ------------------------------------------------------------------
+    # SNMP
+    # ------------------------------------------------------------------
+    - name: Arrancar y habilitar SNMP daemon
+      ansible.builtin.systemd:
+        name: "{{ 'snmpd' if ansible_os_family == 'Debian' else 'snmpd' }}"
+        state: started
+        enabled: true
+
+    # ------------------------------------------------------------------
+    # Cron (poller)
+    # ------------------------------------------------------------------
+    - name: Configurar cron de Cacti (poller cada 5 minutos)
+      ansible.builtin.cron:
+        name: "Cacti Poller"
+        user: "{{ _web_user }}"
+        minute: "*/5"
+        job: "php {{ _cacti_path }}/poller.php > /dev/null 2>&1"
+      ignore_errors: true
+
+    # ------------------------------------------------------------------
+    # PHP-FPM (el servidor web se configura centralmente)
+    # ------------------------------------------------------------------
+    - name: Comprobar que PHP-FPM compartido está disponible
+      ansible.builtin.wait_for:
+        path: "{{ _php_fpm_socket }}"
+        timeout: 10
+
+    # ------------------------------------------------------------------
+    # SELinux (RHEL/Rocky)
+    # ------------------------------------------------------------------
+    - name: Configurar SELinux para Cacti
+      ansible.posix.seboolean:
+        name: "{{ item }}"
+        state: true
+        persistent: true
+      loop:
+        - httpd_can_network_connect
+        - httpd_can_network_connect_db
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_selinux.status | default('disabled') == 'enabled'
+      ignore_errors: true
+
+    # ------------------------------------------------------------------
+    # Firewall
+    # ------------------------------------------------------------------
+    - name: Recopilar estado de los servicios
+      ansible.builtin.service_facts:
+
+    - name: Abrir HTTP en firewalld (RHEL/Rocky)
+      ansible.posix.firewalld:
+        service: http
+        permanent: true
+        immediate: true
+        state: enabled
+      when:
+        - ansible_os_family == 'RedHat'
+        - "'firewalld.service' in ansible_facts.services | default({})"
+        - ansible_facts.services['firewalld.service'].state == 'running'
+
+    - name: Abrir HTTP en ufw (Ubuntu)
+      community.general.ufw:
+        rule: allow
+        port: "80"
+        proto: tcp
+      when:
+        - ansible_os_family == 'Debian'
+        - "'ufw.service' in ansible_facts.services | default({})"
+        - ansible_facts.services['ufw.service'].state == 'running'
+
+    - name: Forzar handlers pendientes
+      ansible.builtin.meta: flush_handlers
+
+    # ------------------------------------------------------------------
+    # Comprobaciones
+    # ------------------------------------------------------------------
+    - name: Resumen de la instalación
+      ansible.builtin.debug:
+        msg:
+          - "Cacti {{ cacti_version }} instalado desde el tarball oficial."
+          - "URL: http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}/cacti/"
+          - "Usuario: admin / Contraseña: {{ cacti_admin_password }}"
+          - "Poller PHP configurado cada 5 minutos vía cron"
+
+  handlers:
+    - name: Reiniciar MariaDB
+      ansible.builtin.systemd:
+        name: mariadb
+        state: restarted

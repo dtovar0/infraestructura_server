@@ -1,0 +1,14 @@
+# {{ ansible_managed }}
+{% for service in enabled_web_services %}
+<VirtualHost *:443>
+    ServerName {{ service_hostnames[service] }}
+    SSLEngine on
+    SSLCertificateFile {{ ssl_certificate_path }}
+    SSLCertificateKeyFile {{ ssl_certificate_key_path }}
+    SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1
+    ProxyPreserveHost On
+    RequestHeader set X-Forwarded-Proto "https"
+    ProxyPass / {{ service_backend_urls[service] }}/
+    ProxyPassReverse / {{ service_backend_urls[service] }}/
+</VirtualHost>
+{% endfor %}

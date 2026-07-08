@@ -1,0 +1,4 @@
+- import_playbook: ../../reinstall.yml
+  vars: { reinstall_target: webserver }
+- import_playbook: ../../../webserver-install/playbook.yml
+  vars: { configure_vhosts: false }

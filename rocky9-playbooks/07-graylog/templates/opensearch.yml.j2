@@ -1,0 +1,19 @@
+# {{ ansible_managed }}
+# Configuración de OpenSearch para Graylog (nodo único, sin plugin de seguridad)
+
+cluster.name: graylog
+node.name: {{ ansible_hostname }}
+
+path.data: /var/lib/opensearch
+path.logs: /var/log/opensearch
+
+network.host: 127.0.0.1
+http.port: 9200
+
+discovery.type: single-node
+
+# Graylog gestiona sus propios índices
+action.auto_create_index: false
+
+# Instalación local: se desactiva TLS/autenticación del plugin de seguridad
+plugins.security.disabled: true

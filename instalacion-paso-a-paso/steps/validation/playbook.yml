@@ -1,0 +1,2 @@
+- import_playbook: ../../validate.yml
+  vars: { validation_target: all }

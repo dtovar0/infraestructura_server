@@ -1,0 +1,476 @@
+---
+# Este paso sigue el procedimiento oficial de Pandora Open: el "make install"
+# del repositorio (extra/pandora_deploy.sh) instala el stack completo
+# (MySQL Server, PHP 8.5, Apache, consola, servidor, Tentacle y agente).
+# Al terminar el make install se sustituye Apache (httpd) por Nginx y se
+# reactiva SELinux (el instalador lo desactiva) con los booleanos y
+# contextos que la consola necesita para funcionar en enforcing.
+
+- name: Paso 01 | Instalar Pandora Open
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    pandora_open_repo: "https://github.com/pandorafms/pandora-open.git"
+    pandora_open_dir: /opt/pandora-open
+    pandora_deploy_script: "{{ pandora_open_dir }}/extra/pandora_deploy.sh"
+    pandora_www_dir: /var/www/pandora
+    pandora_console_dir: "{{ pandora_www_dir }}/pandora_console"
+    pandora_timezone: America/Monterrey
+    pandora_db_name: pandoradb
+    pandora_db_user: usr_pandora
+    pandora_credentials_file: "{{ playbook_dir }}/../credentials/pandora.yml"
+
+  pre_tasks:
+    - name: Validar Rocky Linux o RHEL 9
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == 'RedHat'
+          - ansible_facts.distribution_major_version == '9'
+        fail_msg: Este paso requiere Rocky Linux o RHEL 9.
+
+    - name: Crear directorio local de credenciales
+      ansible.builtin.file:
+        path: "{{ pandora_credentials_file | dirname }}"
+        state: directory
+        mode: "0700"
+      become: false
+
+    # El prefijo fijo garantiza mayúscula, minúscula, dígito y carácter
+    # especial, requisitos de la política de contraseñas del instalador.
+    - name: Crear credenciales de Pandora la primera vez
+      ansible.builtin.copy:
+        dest: "{{ pandora_credentials_file }}"
+        mode: "0600"
+        force: false
+        content: |
+          ---
+          pandora_admin_user: admin
+          pandora_admin_password: "Ad4!{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+          pandora_db_password: "Pd4!{{ lookup('password', '/dev/null length=28 chars=ascii_letters,digits') }}"
+          pandora_db_root_password: "Rt4!{{ lookup('password', '/dev/null length=28 chars=ascii_letters,digits') }}"
+      become: false
+      no_log: true
+
+    - name: Cargar credenciales de Pandora
+      ansible.builtin.include_vars:
+        file: "{{ pandora_credentials_file }}"
+      no_log: true
+
+    # Compatibilidad con archivos de credenciales creados antes de que se
+    # guardara el acceso de la consola: se genera y persiste al final.
+    - name: Completar el acceso de la consola si falta
+      ansible.builtin.set_fact:
+        pandora_admin_user: "{{ pandora_admin_user | default('admin') }}"
+        pandora_admin_password: >-
+          {{ pandora_admin_password
+             | default('Ad4!' ~ lookup('password', '/dev/null length=24 chars=ascii_letters,digits'), true) }}
+      no_log: true
+
+  tasks:
+    # ------------------------------------------------------------------
+    # Instalador oficial de Pandora Open
+    # ------------------------------------------------------------------
+    - name: Instalar dependencias del instalador
+      ansible.builtin.dnf:
+        name:
+          - make
+          - tar
+          - git
+          - git-lfs
+          - rsync
+          - nano
+          - sed
+        state: present
+
+    - name: Inicializar Git LFS
+      ansible.builtin.command: git lfs install
+      changed_when: false
+
+    # force descarta los parches locales antes de actualizar; se vuelven a
+    # aplicar en las tareas siguientes.
+    - name: Clonar Pandora Open en /opt
+      ansible.builtin.git:
+        repo: "{{ pandora_open_repo }}"
+        dest: "{{ pandora_open_dir }}"
+        update: true
+        force: true
+
+    # ------------------------------------------------------------------
+    # Parches sobre extra/pandora_deploy.sh
+    # ------------------------------------------------------------------
+    - name: Ubicar la consola en {{ pandora_console_dir }}
+      ansible.builtin.lineinfile:
+        path: "{{ pandora_deploy_script }}"
+        regexp: '^PANDORA_CONSOLE='
+        line: "PANDORA_CONSOLE={{ pandora_console_dir }}"
+
+    - name: Establecer la zona horaria por defecto
+      ansible.builtin.lineinfile:
+        path: "{{ pandora_deploy_script }}"
+        regexp: '^\[ "\$TZ" \] \|\| TZ='
+        line: '[ "$TZ" ] || TZ="{{ pandora_timezone }}"'
+
+    - name: Ajustar la base y el usuario a la nomenclatura del proyecto
+      ansible.builtin.lineinfile:
+        path: "{{ pandora_deploy_script }}"
+        regexp: '^\[ "\${{ item.var }}" \] \|\| {{ item.var }}='
+        line: '[ "${{ item.var }}" ] || {{ item.var }}={{ item.value }}'
+      loop:
+        - { var: DBNAME, value: "{{ pandora_db_name }}" }
+        - { var: DBUSER, value: "{{ pandora_db_user }}" }
+      loop_control:
+        label: "{{ item.var }}"
+
+    - name: Reemplazar las contraseñas de fábrica por las generadas
+      ansible.builtin.lineinfile:
+        path: "{{ pandora_deploy_script }}"
+        regexp: '^\[ "\${{ item.var }}" \] \|\| {{ item.var }}='
+        line: "[ \"${{ item.var }}\" ] || {{ item.var }}='{{ item.value }}'"
+      loop:
+        - { var: DBPASS, value: "{{ pandora_db_password }}" }
+        - { var: DBROOTPASS, value: "{{ pandora_db_root_password }}" }
+      loop_control:
+        label: "{{ item.var }}"
+      no_log: true
+
+    # La copia de la consola está hardcodeada a /var/www/html/ y no usa
+    # $PANDORA_CONSOLE; sin este parche el instalador deja la consola en
+    # /var/www/html y luego no encuentra pandoradb.sql en la ruta nueva.
+    - name: Corregir el destino de copia de la consola
+      ansible.builtin.replace:
+        path: "{{ pandora_deploy_script }}"
+        regexp: 'cp -Ra pandora_console /var/www/html/'
+        replace: 'cp -Ra pandora_console {{ pandora_www_dir }}/'
+
+    # La revisión de instalación previa la hace este playbook (bloque de
+    # limpieza más abajo). Se parchea en el script porque el Makefile invoca
+    # el deploy con sudo, que resetea el entorno: pasar SKIP_PRECHECK como
+    # variable de entorno no llega al script.
+    - name: Desactivar el precheck del instalador
+      ansible.builtin.lineinfile:
+        path: "{{ pandora_deploy_script }}"
+        regexp: '^\[ "\$SKIP_PRECHECK" \] \|\| SKIP_PRECHECK='
+        line: '[ "$SKIP_PRECHECK" ] || SKIP_PRECHECK=1'
+
+    - name: Comprobar que la carpeta {{ pandora_www_dir }} existe
+      ansible.builtin.file:
+        path: "{{ pandora_www_dir }}"
+        state: directory
+        mode: "0755"
+
+    # ------------------------------------------------------------------
+    # Instalación previa
+    # ------------------------------------------------------------------
+    # config.php se genera después de cargar el esquema en la base; es el
+    # marcador de que el instalador llegó al final, a diferencia de
+    # /usr/bin/pandora_server, que queda aunque la corrida falle a medias.
+    - name: Comprobar si Pandora ya está instalado
+      ansible.builtin.stat:
+        path: "{{ pandora_console_dir }}/include/config.php"
+      register: pandora_console_config
+
+    # Si hay restos de una instalación previa que no llegó al final, se
+    # borran (servicios, servidor, agente, base de datos, consolas y
+    # directorios de datos) para reinstalar desde cero.
+    - name: Borrar la instalación previa incompleta
+      when: not pandora_console_config.stat.exists
+      block:
+        - name: Detener servicios de una instalación previa
+          ansible.builtin.systemd_service:
+            name: "{{ item }}"
+            state: stopped
+            enabled: false
+          loop:
+            - pandora_server
+            - tentacle_serverd
+            - pandora_agent_daemon
+          failed_when: false
+
+        - name: Comprobar si hay un servidor de Pandora previo
+          ansible.builtin.stat:
+            path: /usr/bin/pandora_server
+          register: pandora_server_previo
+
+        - name: Desinstalar el servidor previo
+          ansible.builtin.command: ./pandora_server_installer --uninstall
+          args:
+            chdir: "{{ pandora_open_dir }}/pandora_server"
+          when: pandora_server_previo.stat.exists
+          failed_when: false
+
+        - name: Comprobar si hay un agente de Pandora previo
+          ansible.builtin.stat:
+            path: /usr/bin/pandora_agent
+          register: pandora_agent_previo
+
+        - name: Desinstalar el agente previo
+          ansible.builtin.command: ./pandora_agent_installer --uninstall
+          args:
+            chdir: "{{ pandora_open_dir }}/pandora_agent/unix"
+          when: pandora_agent_previo.stat.exists
+          failed_when: false
+
+        # failed_when: false — si MySQL no está instalado todavía o el root
+        # aún no tiene la contraseña de credentials/pandora.yml, tampoco
+        # existe la base (el instalador la crea después de configurar root).
+        - name: Borrar la base de datos y el usuario previos
+          ansible.builtin.command:
+            argv:
+              - mysql
+              - -uroot
+              - --protocol=socket
+              - -e
+              - >-
+                DROP DATABASE IF EXISTS {{ pandora_db_name }};
+                DROP USER IF EXISTS '{{ pandora_db_user }}'@'%';
+                DROP USER IF EXISTS '{{ pandora_db_user }}'@'localhost';
+          environment:
+            MYSQL_PWD: "{{ pandora_db_root_password }}"
+          failed_when: false
+          no_log: true
+
+        - name: Borrar restos de consolas y datos previos
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /var/www/html/pandora_console
+            - "{{ pandora_console_dir }}"
+            - /etc/pandora
+            - /var/spool/pandora
+            - /var/log/pandora
+
+    # ------------------------------------------------------------------
+    # make / make install
+    # ------------------------------------------------------------------
+    - name: Ejecutar make
+      ansible.builtin.command: make
+      args:
+        chdir: "{{ pandora_open_dir }}"
+      when: not pandora_console_config.stat.exists
+
+    - name: Ejecutar make install (instala MySQL, PHP 8.5, Apache y Pandora)
+      ansible.builtin.command: make install
+      args:
+        chdir: "{{ pandora_open_dir }}"
+      when: not pandora_console_config.stat.exists
+
+    # El instalador deja el acceso de fábrica admin/pandora; se restablece
+    # en cada corrida para que siempre coincida con credentials/pandora.yml
+    # (la consola usa hash MD5).
+    - name: Establecer la contraseña del admin de la consola
+      ansible.builtin.command:
+        argv:
+          - mysql
+          - -uroot
+          - --protocol=socket
+          - "{{ pandora_db_name }}"
+          - -e
+          - >-
+            UPDATE tusuario SET password = MD5('{{ pandora_admin_password }}')
+            WHERE id_user = '{{ pandora_admin_user }}';
+      environment:
+        MYSQL_PWD: "{{ pandora_db_root_password }}"
+      changed_when: false
+      no_log: true
+
+    # ------------------------------------------------------------------
+    # Sustituir Apache por Nginx
+    # ------------------------------------------------------------------
+    - name: Detener y deshabilitar Apache
+      ansible.builtin.systemd_service:
+        name: httpd
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: Borrar httpd
+      ansible.builtin.dnf:
+        name: httpd
+        state: absent
+
+    - name: Instalar Nginx
+      ansible.builtin.dnf:
+        name: nginx
+        state: present
+
+    # El PHP-FPM que deja el instalador corre como apache; al servir con
+    # Nginx el pool debe correr como nginx.
+    - name: Ejecutar PHP-FPM como el usuario nginx
+      ansible.builtin.lineinfile:
+        path: /etc/php-fpm.d/www.conf
+        regexp: '^{{ item.key }}\s*='
+        line: "{{ item.key }} = nginx"
+      loop:
+        - { key: user }
+        - { key: group }
+      loop_control:
+        label: "{{ item.key }}"
+
+    # El instalador deja la consola con dueño apache (config.php es 0600);
+    # al correr PHP-FPM como nginx hay que traspasarle la propiedad.
+    - name: Dar la consola al usuario nginx
+      ansible.builtin.file:
+        path: "{{ pandora_console_dir }}"
+        state: directory
+        owner: nginx
+        group: nginx
+        recurse: true
+
+    # Sesiones y caché de PHP quedan con grupo apache; sin esto la consola
+    # no puede iniciar sesión (PHP no puede escribir la sesión).
+    - name: Dar los directorios de sesiones y caché de PHP al grupo nginx
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        group: nginx
+        recurse: true
+      loop:
+        - /var/lib/php/session
+        - /var/lib/php/wsdlcache
+        - /var/lib/php/opcache
+
+    - name: Publicar la consola con Nginx
+      ansible.builtin.template:
+        src: templates/nginx-pandora.conf.j2
+        dest: /etc/nginx/default.d/pandora.conf
+        mode: "0644"
+
+    - name: Validar configuración de Nginx
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    # ------------------------------------------------------------------
+    # Reactivar SELinux (pandora_deploy.sh hace setenforce 0 y deja
+    # SELINUX=disabled en /etc/selinux/config; como corre en la misma
+    # sesión de arranque el kernel queda en permissive, así que se puede
+    # volver a enforcing sin reiniciar) y corregir booleanos y contextos
+    # para que la consola funcione con SELinux activo.
+    # ------------------------------------------------------------------
+    - name: Instalar utilerías de SELinux para Ansible
+      ansible.builtin.dnf:
+        name:
+          - policycoreutils-python-utils
+          - python3-libselinux
+          - python3-libsemanage
+        state: present
+
+    - name: Restablecer SELINUX=enforcing en /etc/selinux/config
+      ansible.builtin.lineinfile:
+        path: /etc/selinux/config
+        regexp: '^SELINUX='
+        line: SELINUX=enforcing
+
+    - name: Consultar el estado actual de SELinux
+      ansible.builtin.command: getenforce
+      register: selinux_state
+      changed_when: false
+
+    - name: Advertir si SELinux quedó desactivado desde el arranque
+      ansible.builtin.debug:
+        msg: >-
+          SELinux está deshabilitado en el kernel; ya quedó como enforcing en
+          /etc/selinux/config. Reinicia el servidor y vuelve a ejecutar este
+          paso para aplicar booleanos y contextos.
+      when: selinux_state.stdout == 'Disabled'
+
+    - name: Permitir a PHP-FPM conectar con la base y enviar correo (SELinux)
+      ansible.posix.seboolean:
+        name: "{{ item }}"
+        state: true
+        persistent: true
+      loop:
+        - httpd_can_network_connect
+        - httpd_can_network_connect_db
+        - httpd_can_sendmail
+      when: selinux_state.stdout != 'Disabled'
+
+    - name: Etiquetar la consola como escribible para PHP-FPM (SELinux)
+      community.general.sefcontext:
+        target: "{{ item }}(/.*)?"
+        setype: httpd_sys_rw_content_t
+        state: present
+      loop:
+        - "{{ pandora_www_dir }}"
+        - /var/spool/pandora
+      when: selinux_state.stdout != 'Disabled'
+      register: pandora_sefcontext
+
+    - name: Aplicar los contextos SELinux
+      ansible.builtin.command: restorecon -R {{ pandora_www_dir }} /var/spool/pandora
+      when: pandora_sefcontext is changed
+
+    - name: Volver a poner SELinux en modo enforcing
+      ansible.builtin.command: setenforce 1
+      when: selinux_state.stdout == 'Permissive'
+
+    # ------------------------------------------------------------------
+    # Servicios y comprobaciones
+    # ------------------------------------------------------------------
+    - name: Reiniciar los servicios web y de Pandora
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      loop:
+        - php-fpm
+        - nginx
+        - pandora_server
+        - tentacle_serverd
+
+    - name: Iniciar Pandora Agent
+      ansible.builtin.systemd_service:
+        name: pandora_agent_daemon
+        enabled: true
+        state: restarted
+      ignore_errors: true
+
+    - name: Esperar a que la consola responda a través de Nginx
+      ansible.builtin.uri:
+        url: "http://127.0.0.1/pandora_console/"
+        status_code: 200
+      register: pandora_health
+      until: pandora_health.status | default(0) == 200
+      retries: 12
+      delay: 5
+
+    - name: Abrir HTTP y Tentacle en firewalld
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        permanent: true
+        immediate: true
+        state: enabled
+      loop:
+        - 80/tcp
+        - 41121/tcp
+
+    - name: Guardar URL y accesos en credentials/pandora.yml
+      ansible.builtin.copy:
+        dest: "{{ pandora_credentials_file }}"
+        mode: "0600"
+        content: |
+          ---
+          pandora_url: "http://{{ ansible_default_ipv4.address }}/pandora_console/"
+          pandora_admin_user: "{{ pandora_admin_user }}"
+          pandora_admin_password: "{{ pandora_admin_password }}"
+          pandora_db_name: "{{ pandora_db_name }}"
+          pandora_db_user: "{{ pandora_db_user }}"
+          pandora_db_password: "{{ pandora_db_password }}"
+          pandora_db_root_password: "{{ pandora_db_root_password }}"
+      become: false
+      no_log: true
+
+    - name: Mostrar resumen
+      ansible.builtin.debug:
+        msg:
+          - "Pandora Open quedó instalado con el instalador oficial."
+          - "URL: http://{{ ansible_default_ipv4.address }}/pandora_console/"
+          - "Consola en {{ pandora_console_dir }} (base {{ pandora_db_name }}, usuario {{ pandora_db_user }})."
+          - "Servidor de datos (Tentacle) escuchando en el puerto 41121."
+          - "Apache fue reemplazado por Nginx tras el make install."
+          - "SELinux quedó reactivado en modo enforcing."
+          - "URL y accesos (consola y base): credentials/pandora.yml"

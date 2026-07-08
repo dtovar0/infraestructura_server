@@ -1,0 +1,31 @@
+<?php
+// Archivo administrado por Ansible. No editar manualmente.
+return [
+    'database' => [
+        'host' => '127.0.0.1',
+        'port' => '3306',
+        'user' => '{{ pdns_db_user }}',
+        'password' => '{{ pdns_db_password }}',
+        'name' => '{{ pdns_db_name }}',
+        'type' => 'mysql',
+        'charset' => 'latin1',
+    ],
+    'security' => [
+        'session_key' => '{{ poweradmin_session_key }}',
+        'password_encryption' => 'bcrypt',
+        'password_cost' => 12,
+    ],
+    'interface' => [
+        'language' => 'es_ES',
+        'base_url_prefix' => '/poweradmin',
+    ],
+    'dns' => [
+        'hostmaster' => 'hostmaster.{{ pdns_default_domain }}',
+        'ns1' => 'ns1.{{ pdns_default_domain }}',
+        'ns2' => '',
+    ],
+    'pdns_api' => [
+        'url' => 'http://127.0.0.1:{{ pdns_api_port }}',
+        'key' => '{{ pdns_api_key }}',
+    ],
+];

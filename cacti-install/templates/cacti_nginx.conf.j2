@@ -1,0 +1,39 @@
+# {{ ansible_managed }}
+# nginx configuration for Cacti
+{% set cacti_root = cacti_install_root | default('/var/www') + '/cacti' %}
+
+server {
+    listen 80;
+    server_name {{ service_hostnames.cacti }};
+
+    root {{ cacti_root }};
+    index index.php index.html;
+
+    # La aplicación vive bajo /cacti (url_path por defecto del paquete)
+    location = / {
+        return 302 /cacti/;
+    }
+
+    location /cacti {
+        alias {{ cacti_root }};
+        try_files $uri $uri/ /cacti/index.php?$query_string;
+
+        location ~ \.php$ {
+            fastcgi_pass unix:{{ _php_fpm_socket }};
+            fastcgi_index index.php;
+            fastcgi_param SCRIPT_FILENAME $request_filename;
+            include fastcgi_params;
+        }
+    }
+
+    location ~ /\.ht {
+        deny all;
+    }
+
+    # Proteger directorios sensibles (include/ sí se sirve: contiene los
+    # temas CSS/JS de la interfaz)
+    location ~ /cacti/(install|cli|log|resource|scripts)/ {
+        deny all;
+        return 404;
+    }
+}

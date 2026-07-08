@@ -1,9 +1,9 @@
 # {{ ansible_managed }}
 server {
-    listen 80 default_server;
-    listen [::]:80 default_server;
+    listen 80;
+    listen [::]:80;
 
-    server_name _;
+    server_name {{ service_hostnames.netbox }};
 
     client_max_body_size 25m;
 

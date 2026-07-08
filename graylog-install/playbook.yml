@@ -280,15 +280,6 @@
         - "'ufw.service' in ansible_facts.services | default({})"
         - ansible_facts.services['ufw.service'].state == 'running'
 
-    - name: Esperar a que la interfaz web de Graylog responda
-      ansible.builtin.uri:
-        url: "http://127.0.0.1:9000/api/system/lbstatus"
-        status_code: 200
-      register: graylog_ping
-      retries: 60
-      delay: 5
-      until: graylog_ping.status == 200
-
     - name: Resumen de la instalación
       ansible.builtin.debug:
         msg:

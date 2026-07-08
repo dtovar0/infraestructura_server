@@ -1,0 +1,13 @@
+# {{ ansible_managed }}
+<VirtualHost *:80>
+    ServerName {{ service_hostnames.zabbix }}
+    DocumentRoot /usr/share/zabbix
+    DirectoryIndex index.php
+    <Directory /usr/share/zabbix>
+        Require all granted
+        AllowOverride None
+    </Directory>
+    <FilesMatch "\.php$">
+        SetHandler "proxy:unix:{{ _zabbix_php_fpm_socket }}|fcgi://localhost/"
+    </FilesMatch>
+</VirtualHost>

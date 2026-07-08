@@ -1,0 +1,272 @@
+---
+- name: FORCE - eliminar instalación previa antes de reinstalar
+  hosts: cleanup
+  become: true
+  vars:
+    force_remove_paths:
+      - /var/lib/mysql
+      - /var/lib/pgsql
+      - /var/lib/postgresql
+      - /var/lib/mongo
+      - /var/lib/opensearch
+      - /var/lib/graylog-server
+      - /var/lib/grafana
+      - /var/lib/zabbix
+      - /var/lib/redis
+      - /var/lib/docker
+      - /var/lib/containerd
+      - /var/lib/mongodb
+      - /var/lib/redis-server
+      - /opt/netbox
+      - /opt/docker-services
+      - /opt/docker
+      - /var/www/poweradmin
+      - /var/www/html/pandora_console
+      - /usr/share/cacti
+      - /etc/pdns
+      - /etc/pdns-recursor
+      - /etc/powerdns
+      - /etc/graylog
+      - /etc/opensearch
+      - /etc/grafana
+      - /etc/zabbix
+      - /etc/pandora
+      - /etc/cacti
+      - /etc/docker
+      - /etc/mysql
+      - /etc/my.cnf
+      - /etc/my.cnf.d
+      - /etc/postgresql
+      - /etc/mongod.conf
+      - /etc/mongodb.conf
+      - /etc/redis
+      - /etc/redis.conf
+      - /etc/php
+      - /etc/php.d
+      - /var/log/netbox
+      - /var/log/mysql
+      - /var/log/mariadb
+      - /var/log/postgresql
+      - /var/log/mongodb
+      - /var/log/opensearch
+      - /var/log/graylog-server
+      - /var/log/grafana
+      - /var/log/zabbix
+      - /var/log/pandora
+      - /var/log/cacti
+      - /var/cache/netbox
+      - /var/cache/grafana
+  tasks:
+    - name: Advertir que comenzó la limpieza destructiva
+      ansible.builtin.debug:
+        msg: "FORCE activo: se eliminarán bases, datos, paquetes y configuraciones administradas."
+
+    - name: Inventariar servicios instalados
+      ansible.builtin.service_facts:
+
+    - name: Seleccionar servicios administrados en ejecución
+      ansible.builtin.set_fact:
+        force_services: >-
+          {{ ansible_facts.services | dict2items
+             | selectattr('key', 'match', '^(netbox|netbox-rq|pdns|pdns-recursor|mariadb|mysql|postgresql.*|mongod|opensearch|graylog-server|grafana-server|zabbix.*|nginx|httpd|apache2|docker|containerd)[.]service$')
+             | rejectattr('key', 'search', '@[.]service$')
+             | selectattr('value.state', 'equalto', 'running')
+             | map(attribute='key')
+             | list }}
+
+    # Los contenedores deben eliminarse ANTES de detener docker: con el
+    # demonio parado los overlay de los contenedores quedan montados y el
+    # borrado de /var/lib/docker falla con "Device or resource busy".
+    - name: Detener y eliminar todos los contenedores Docker
+      ansible.builtin.shell: docker ps -aq | xargs -r docker rm -f
+      register: docker_containers_removed
+      changed_when: docker_containers_removed.stdout | length > 0
+      failed_when: false
+      when: "'docker.service' in force_services"
+
+    - name: Eliminar imágenes, redes y volúmenes administrados por Docker
+      ansible.builtin.command: docker system prune --all --volumes --force
+      register: docker_prune
+      changed_when: "'Total reclaimed space: 0B' not in docker_prune.stdout"
+      failed_when: false
+      when: "'docker.service' in force_services"
+
+    - name: Detener servicios administrados en ejecución
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+      loop: "{{ force_services }}"
+
+    # docker.socket reactivaría el demonio en la próxima conexión al socket.
+    - name: Detener el socket de Docker
+      ansible.builtin.command: systemctl stop docker.socket
+      changed_when: true
+      failed_when: false
+      when: "'docker.service' in ansible_facts.services"
+
+    # containerd usa KillMode=process: al pararlo, los shims de contenedores
+    # sobreviven y mantienen montados los overlay bajo /var/lib/docker.
+    - name: Terminar procesos shim de containerd residuales
+      ansible.builtin.command: pkill -f containerd-shim
+      register: shim_kill
+      changed_when: shim_kill.rc == 0
+      failed_when: false
+
+    - name: Desmontar sistemas de archivos residuales de Docker/containerd
+      ansible.builtin.shell: |
+        awk '$2 ~ "^/(var/lib/(docker|containerd)|run/docker)(/|$)" {print $2}' /proc/self/mounts \
+          | sort -r | while read -r punto; do umount -lf "$punto" && echo "$punto"; done
+      register: docker_umount
+      changed_when: docker_umount.stdout | length > 0
+      failed_when: false
+
+    - name: Inventariar paquetes instalados
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Seleccionar paquetes administrados existentes
+      ansible.builtin.set_fact:
+        force_packages: >-
+          {{ ansible_facts.packages.keys()
+             | select('match', '^(mariadb|MariaDB|mysql|postgresql|mongodb|mongodb-org|opensearch|graylog|grafana|zabbix|pandora|pandorafms|cacti|rrdtool|snmp|redis|pdns|powerdns|php|nginx|httpd|apache2|docker|containerd)')
+             | list }}
+
+    - name: Eliminar exactamente los paquetes administrados encontrados
+      ansible.builtin.package:
+        name: "{{ force_packages }}"
+        state: absent
+      when: force_packages | length > 0
+
+    - name: Borrar datos y configuraciones de la instalación previa
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ force_remove_paths }}"
+
+    - name: Buscar directorios versionados de NetBox y Poweradmin
+      ansible.builtin.find:
+        paths: "{{ item.path }}"
+        patterns: "{{ item.pattern }}"
+        file_type: directory
+      loop:
+        - { path: /opt, pattern: 'netbox-*' }
+        - { path: /var/www, pattern: 'poweradmin-*' }
+      register: versioned_installations
+
+    - name: Borrar directorios versionados encontrados
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ versioned_installations.results | map(attribute='files') | flatten }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Buscar unidades systemd creadas por la instalación
+      ansible.builtin.find:
+        paths: /etc/systemd/system
+        patterns:
+          - 'infra-*.service'
+          - 'netbox*.service'
+        file_type: any
+      register: managed_systemd_units
+
+    - name: Borrar unidades systemd creadas por la instalación
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ managed_systemd_units.files }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Recargar systemd después de borrar las unidades
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Buscar virtual hosts creados por la instalación
+      ansible.builtin.find:
+        paths: "{{ item }}"
+        patterns:
+          - netbox
+          - netbox.conf
+          - poweradmin
+          - poweradmin.conf
+          - graylog
+          - graylog.conf
+          - grafana
+          - grafana.conf
+          - authelia
+          - authelia.conf
+          - vaultwarden
+          - vaultwarden.conf
+          - zabbix
+          - zabbix.conf
+          - pandora
+          - pandora.conf
+          - cacti
+          - cacti.conf
+        file_type: any
+      loop:
+        - /etc/nginx/sites-available
+        - /etc/nginx/sites-enabled
+        - /etc/nginx/conf.d
+        - /etc/apache2/sites-available
+        - /etc/apache2/sites-enabled
+        - /etc/httpd/conf.d
+      register: managed_vhosts
+
+    - name: Borrar virtual hosts creados por la instalación
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ managed_vhosts.results | map(attribute='files') | flatten }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Buscar repositorios y claves agregados por la instalación
+      ansible.builtin.find:
+        paths: "{{ item.path }}"
+        patterns: "{{ item.patterns }}"
+        file_type: file
+      loop:
+        - path: /etc/apt/sources.list.d
+          patterns: ['docker*', 'grafana*', 'mongodb*', 'opensearch*', 'pandorafms*', 'ondrej*', 'deadsnakes*']
+        - path: /etc/apt/keyrings
+          patterns: ['docker*', 'grafana*', 'mongodb*', 'opensearch*']
+        - path: /etc/yum.repos.d
+          patterns: ['docker*', 'grafana*', 'mongodb*', 'opensearch*', 'pandorafms*']
+      register: managed_repository_files
+
+    - name: Borrar repositorios y claves agregados por la instalación
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ managed_repository_files.results | map(attribute='files') | flatten }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Verificar que datos y configuraciones fueron eliminados
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ force_remove_paths }}"
+      register: force_removed_paths
+
+    - name: Confirmar limpieza completa
+      ansible.builtin.assert:
+        that: not item.stat.exists
+        fail_msg: "FORCE no pudo eliminar {{ item.item }}; se cancela la reinstalación."
+      loop: "{{ force_removed_paths.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Volver a inventariar paquetes tras la limpieza
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Confirmar que todos los paquetes seleccionados fueron eliminados
+      ansible.builtin.assert:
+        that: (force_packages | intersect(ansible_facts.packages.keys() | list) | length) == 0
+        fail_msg: "FORCE dejó paquetes administrados instalados; se cancela la reinstalación."
+
+    - name: Limpiar metadatos del gestor de paquetes
+      ansible.builtin.command: "{{ 'dnf clean all' if ansible_os_family == 'RedHat' else 'apt-get clean' }}"
+      changed_when: true

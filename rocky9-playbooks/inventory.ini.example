@@ -1,0 +1,6 @@
+[rocky9]
+# Cambia la IP y el usuario antes de ejecutar el playbook.
+servidor-rocky ansible_host=192.168.1.100 ansible_user=rocky
+
+# Para probar directamente en el mismo servidor, puedes usar:
+# localhost ansible_connection=local

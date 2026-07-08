@@ -1,0 +1,11 @@
+services:
+  tacacs:
+    build: .
+    image: infra-tacacs:local
+    container_name: tacacs
+    restart: unless-stopped
+    ports:
+      - "49:49/tcp"
+    volumes:
+      - ./etc:/etc/tac_plus
+      - ./logs:/var/log/tac_plus

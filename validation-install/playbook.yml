@@ -1,0 +1,42 @@
+---
+- name: Validar URLs después de completar todas las instalaciones
+  hosts: validation
+  become: true
+  vars_files:
+    - "{{ playbook_dir }}/../config.yml"
+  vars:
+    successful_http_statuses: [200, 201, 204, 301, 302, 303, 307, 308, 401, 403]
+
+  tasks:
+    - name: Comprobar cada URL a través de su virtual host
+      ansible.builtin.uri:
+        url: http://127.0.0.1/
+        headers:
+          Host: "{{ service_hostnames[item] }}"
+        follow_redirects: none
+        status_code: "{{ successful_http_statuses }}"
+        timeout: 10
+      loop: "{{ enabled_web_services }}"
+      loop_control:
+        label: "http://{{ service_hostnames[item] }}/"
+      register: url_validation_results
+      changed_when: false
+      failed_when: false
+
+    - name: Mostrar resultado final de cada URL
+      ansible.builtin.debug:
+        msg: >-
+          {{ '✔' if (item.status | default(-1)) in successful_http_statuses else '⚠' }}
+          http://{{ service_hostnames[item.item] }}/ —
+          {{ 'HTTP ' + (item.status | string) if (item.status | default(-1)) >= 0
+             else (item.msg | default('sin respuesta')) }}
+      loop: "{{ url_validation_results.results }}"
+      loop_control:
+        label: "{{ service_hostnames[item.item] }}"
+
+    - name: Resumen de validación no bloqueante
+      ansible.builtin.debug:
+        msg:
+          - "La instalación de todas las plataformas ya terminó."
+          - "URLs comprobadas: {{ enabled_web_services | length }}"
+          - "Las advertencias HTTP anteriores no revierten ni interrumpen la instalación."

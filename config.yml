@@ -18,6 +18,45 @@
 # ----------------------------------------------------------------------------
 timezone: UTC
 
+# Servidor web central y nombres publicados
+web_server: nginx
+service_domain: lab.local
+ssl_enabled: true
+ssl_certificate_path: /etc/ssl/infraestructura/server.crt
+ssl_certificate_key_path: /etc/ssl/infraestructura/server.key
+service_hostnames:
+  netbox: netbox.lab.local
+  poweradmin: poweradmin.lab.local
+  graylog: graylog.lab.local
+  grafana: grafana.lab.local
+  authelia: auth.lab.local
+  vaultwarden: vault.lab.local
+  zabbix: zabbix.lab.local
+  pandora: pandora.lab.local
+  cacti: cacti.lab.local
+# Backends con puerto propio. Los servicios PHP sin puerto dedicado pasan por
+# su virtual host HTTP local y conservan la misma ruta pública.
+service_backend_urls:
+  netbox: http://127.0.0.1:8001
+  poweradmin: http://127.0.0.1
+  graylog: http://127.0.0.1:9000
+  grafana: http://127.0.0.1:3000
+  authelia: http://127.0.0.1:9091
+  vaultwarden: http://127.0.0.1:8222
+  zabbix: http://127.0.0.1
+  pandora: http://127.0.0.1
+  cacti: http://127.0.0.1
+enabled_web_services:
+  - netbox
+  - poweradmin
+  - graylog
+  - grafana
+  - authelia
+  - vaultwarden
+  - zabbix
+  - pandora
+  - cacti
+
 # ----------------------------------------------------------------------------
 # Graylog (graylog-install)
 # ----------------------------------------------------------------------------
@@ -76,7 +115,6 @@ docker_services:                    # comenta los que no quieras desplegar
   - authelia
   - tacacs
   - vaultwarden
-  - wireguard
 
 # Authelia
 authelia_domain: lab.local          # dominio de las cookies de sesión
@@ -129,3 +167,42 @@ vaultwarden_public_url: "https://vault.lab.local"
 graylog_public_url: "https://graylog.lab.local"
 vaultwarden_sso_only: false         # true = deshabilita el login local de Vaultwarden
 graylog_trusted_proxies: "127.0.0.1/32, ::1/128"  # IPs del reverse proxy con forward-auth
+
+# ----------------------------------------------------------------------------
+# Integración: Monitoreo (Zabbix / Pandora FMS / Cacti) + PowerDNS
+# ----------------------------------------------------------------------------
+# monitoring_system elige qué sistema de monitoreo activa el dispatcher:
+#   zabbix | pandora | cacti
+monitoring_system: pandora
+
+# NetBox API (para los scripts de sincronización inversa)
+netbox_url: "http://127.0.0.1"
+netbox_api_token: ""                # genera un token en NetBox → Admin → API Tokens
+
+# Zabbix
+zabbix_admin_user: Admin
+zabbix_default_group: "NetBox Devices"
+zabbix_default_template: "ICMP Ping"
+zabbix_api_url: "http://127.0.0.1/api_jsonrpc.php"
+
+# Pandora FMS
+pandora_admin_user: admin
+pandora_api_pass: ""                # API password de Pandora (Setup → General)
+pandora_default_group: "NetBox"
+pandora_api_url: "http://127.0.0.1/pandora_console/include/api.php"
+
+# Cacti
+cacti_version: "1.2.31"
+cacti_admin_user: admin
+cacti_url: "http://127.0.0.1/cacti"
+cacti_cli_path: "/var/www/cacti/cli"
+
+# Dispatcher (webhook receiver)
+dispatcher_port: 5000
+dispatcher_bind: "127.0.0.1"
+
+# Integración DNS (reutiliza pdns_api_key y pdns_api_port de arriba)
+integration_dns_zone: "lab.local"
+monitoring_systems:
+  - pandora
+  - cacti

@@ -1,0 +1,16 @@
+# {{ ansible_managed }}
+<VirtualHost *:80>
+    ServerName {{ service_hostnames.poweradmin }}
+    DocumentRoot /var/www/poweradmin
+    DirectoryIndex index.php
+    <Directory /var/www/poweradmin>
+        Require all granted
+        AllowOverride All
+    </Directory>
+    <FilesMatch "\.php$">
+        SetHandler "proxy:unix:{{ php_fpm_socket }}|fcgi://localhost/"
+    </FilesMatch>
+    <DirectoryMatch "^/var/www/poweradmin/(config|sql|vendor|lib|tests|install)">
+        Require all denied
+    </DirectoryMatch>
+</VirtualHost>

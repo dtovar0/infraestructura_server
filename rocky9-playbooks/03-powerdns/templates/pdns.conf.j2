@@ -1,0 +1,20 @@
+# Archivo administrado por Ansible. No editar manualmente.
+launch=gmysql
+gmysql-host=127.0.0.1
+gmysql-port=3306
+gmysql-dbname={{ pdns_db_name }}
+gmysql-user={{ pdns_db_user }}
+gmysql-password={{ pdns_db_password }}
+gmysql-dnssec=yes
+
+local-address=127.0.0.1
+local-port={{ pdns_auth_port }}
+setuid=pdns
+setgid=pdns
+
+api=yes
+api-key={{ pdns_api_key }}
+webserver=yes
+webserver-address=127.0.0.1
+webserver-port={{ pdns_api_port }}
+webserver-allow-from=127.0.0.1

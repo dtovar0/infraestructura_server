@@ -1,0 +1,117 @@
+---
+- name: Validación funcional estricta de la etapa
+  hosts: all
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../config.yml
+  tasks:
+    - name: NetBox responde por su aplicación
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8001/login/
+        status_code: [200, 302]
+      when: validation_target == 'netbox'
+
+    - name: La API de PowerDNS acepta su clave
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8081/api/v1/servers
+        headers: { X-API-Key: "{{ pdns_api_key }}" }
+        status_code: 200
+      no_log: true
+      when: validation_target == 'powerdns'
+
+    - name: Graylog declara estar vivo
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9000/api/system/lbstatus
+        status_code: 200
+      when: validation_target == 'graylog'
+
+    - name: Grafana declara estar saludable
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/api/health
+        status_code: 200
+      when: validation_target == 'grafana'
+
+    - name: Authelia responde saludablemente
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9091/api/health
+        status_code: 200
+      when: validation_target == 'docker-services'
+
+    - name: Vaultwarden responde saludablemente
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8222/alive
+        status_code: 200
+      when: validation_target == 'docker-services'
+
+    - name: Recopilar servicios del sistema
+      ansible.builtin.service_facts:
+      when: validation_target in ['zabbix', 'pandora']
+
+    - name: Zabbix Server está ejecutándose
+      ansible.builtin.assert:
+        that: ansible_facts.services['zabbix-server.service'].state == 'running'
+      when: validation_target == 'zabbix'
+
+    - name: Pandora Server está ejecutándose
+      ansible.builtin.assert:
+        that: ansible_facts.services['pandora_server.service'].state == 'running'
+      when: validation_target == 'pandora'
+
+    - name: Comprobar la aplicación de Cacti
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /var/www/cacti/index.php
+      register: cacti_files
+      when: validation_target == 'cacti'
+
+    - name: Cacti está realmente instalado
+      ansible.builtin.assert:
+        that: cacti_files.results | map(attribute='stat.exists') | min
+      when: validation_target == 'cacti'
+
+    - name: Cacti es accesible directamente por IP y ruta
+      ansible.builtin.uri:
+        url: http://127.0.0.1/cacti/
+        status_code: [200, 302]
+      when:
+        - validation_target in ['webserver', 'all']
+        - "'cacti' in enabled_web_services"
+
+    - name: El esquema de Cacti existe y contiene hosts
+      community.mysql.mysql_query:
+        login_db: "{{ cacti_db_name | default('cacti') }}"
+        query: "SELECT COUNT(*) AS tables_found FROM information_schema.tables WHERE table_schema='{{ cacti_db_name | default('cacti') }}'"
+        login_unix_socket: "{{ '/var/run/mysqld/mysqld.sock' if ansible_os_family | default('Debian') == 'Debian' else '/var/lib/mysql/mysql.sock' }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      register: cacti_database
+      no_log: true
+      when: validation_target == 'cacti'
+
+    - name: El esquema de Cacti no está vacío
+      ansible.builtin.assert:
+        that: cacti_database.query_result[0][0].tables_found | int > 50
+      when: validation_target == 'cacti'
+
+    - name: Validar accesos publicados sin aceptar errores HTTP
+      ansible.builtin.uri:
+        url: http://127.0.0.1/
+        headers: { Host: "{{ service_hostnames[item] }}" }
+        follow_redirects: none
+        status_code: [200, 301, 302, 303, 307, 308]
+      loop: "{{ enabled_web_services }}"
+      when: validation_target in ['webserver', 'all']
+
+    - name: Validar accesos HTTPS publicados
+      ansible.builtin.uri:
+        url: "https://127.0.0.1/"
+        headers: { Host: "{{ service_hostnames[item] }}" }
+        validate_certs: false
+        follow_redirects: none
+        status_code: [200, 301, 302, 303, 307, 308]
+      loop: "{{ enabled_web_services }}"
+      when:
+        - validation_target in ['webserver', 'all']
+        - ssl_enabled | default(true)

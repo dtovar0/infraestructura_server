@@ -1,0 +1,5 @@
+- import_playbook: ../../reinstall.yml
+  vars: { reinstall_target: grafana }
+- import_playbook: ../../../grafana-install/playbook.yml
+- import_playbook: ../../validate.yml
+  vars: { validation_target: grafana }

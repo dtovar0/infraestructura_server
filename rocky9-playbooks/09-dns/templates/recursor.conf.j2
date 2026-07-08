@@ -1,0 +1,8 @@
+# Archivo administrado por Ansible. No editar manualmente.
+# Formato clásico: lo leen tanto pdns-recursor 4.x como 5.x
+# (el formato recursor.yml solo existe desde la 5.0).
+# dnsdist atiende el puerto 53 y reenvía aquí.
+local-address=127.0.0.1
+local-port={{ pdns_recursor_port }}
+allow-from={{ recursor_allow_from | join(', ') }}
+forward-zones={% for zone in pdns_forward_zones %}{{ zone }}=127.0.0.1:{{ pdns_auth_port }}{% if not loop.last %}, {% endif %}{% endfor %}

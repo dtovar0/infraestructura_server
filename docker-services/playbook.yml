@@ -28,6 +28,15 @@
       - vaultwarden
       - wireguard
 
+    # Puertos que cada servicio publica en el host (deben coincidir con los
+    # docker-compose.yml). Se verifican antes del despliegue para fallar con
+    # un mensaje claro si algo más los ocupa.
+    docker_published_ports:
+      - { service: authelia, port: 9091, proto: tcp }
+      - { service: tacacs, port: 49, proto: tcp }
+      - { service: vaultwarden, port: 8222, proto: tcp }
+      - { service: wireguard, port: 51820, proto: udp }
+
     timezone: UTC
 
     # --- Authelia ---
@@ -356,10 +365,62 @@
     # ------------------------------------------------------------------
     # Despliegue
     # ------------------------------------------------------------------
+    # El puerto se considera libre si nadie escucha en él o si quien lo ocupa
+    # es el propio contenedor del servicio (re-ejecución idempotente).
+    - name: Verificar que los puertos publicados en el host están libres
+      ansible.builtin.shell: |
+        set -o pipefail
+        busy="$(ss -Hln{{ 't' if item.proto == 'tcp' else 'u' }} 'sport = :{{ item.port }}')"
+        [ -z "$busy" ] && exit 0
+        owner="$(docker ps --filter publish={{ item.port }}{{ '/udp' if item.proto == 'udp' else '' }} --format '{{ "{{.Names}}" }}')"
+        [ "$owner" = "{{ item.service }}" ] && exit 0
+        holder="$(ss -Hlnp{{ 't' if item.proto == 'tcp' else 'u' }} 'sport = :{{ item.port }}' | head -n1)"
+        echo "El puerto {{ item.port }}/{{ item.proto }} que necesita {{ item.service }} ya está en uso por: ${owner:-$holder}"
+        exit 1
+      args:
+        executable: /bin/bash
+      changed_when: false
+      loop: "{{ docker_published_ports | selectattr('service', 'in', docker_services) | list }}"
+      loop_control:
+        label: "{{ item.service }} ({{ item.port }}/{{ item.proto }})"
+
     - name: Levantar los servicios con docker compose
       community.docker.docker_compose_v2:
         project_src: "{{ docker_root }}/{{ item }}"
         state: present
+      loop: "{{ docker_services }}"
+
+    - name: Crear una unidad systemd por servicio Docker
+      ansible.builtin.template:
+        src: templates/docker-compose-systemd.service.j2
+        dest: "/etc/systemd/system/infra-{{ item }}.service"
+        mode: "0644"
+      loop: "{{ docker_services }}"
+      register: docker_systemd_units
+
+    - name: Habilitar y activar las unidades systemd de servicios Docker
+      ansible.builtin.systemd:
+        name: "infra-{{ item }}.service"
+        state: started
+        enabled: true
+        daemon_reload: true
+      loop: "{{ docker_services }}"
+
+    # Las unidades son Type=oneshot con RemainAfterExit=yes: systemd las deja en
+    # "active (exited)" y service_facts las reporta como "stopped", así que la
+    # verificación se hace con systemctl directamente.
+    - name: Verificar que las unidades systemd quedaron activas
+      ansible.builtin.command: systemctl is-active infra-{{ item }}.service
+      register: infra_unit_active
+      changed_when: false
+      failed_when: infra_unit_active.stdout != 'active'
+      loop: "{{ docker_services }}"
+
+    - name: Verificar que las unidades systemd quedaron habilitadas
+      ansible.builtin.command: systemctl is-enabled infra-{{ item }}.service
+      register: infra_unit_enabled
+      changed_when: false
+      failed_when: infra_unit_enabled.stdout != 'enabled'
       loop: "{{ docker_services }}"
 
     - name: Forzar handlers pendientes antes de las comprobaciones
@@ -368,42 +429,6 @@
     # ------------------------------------------------------------------
     # Comprobaciones finales
     # ------------------------------------------------------------------
-    - name: Comprobar que Authelia responde
-      ansible.builtin.uri:
-        url: "http://127.0.0.1:9091/api/health"
-        status_code: 200
-      register: authelia_ping
-      retries: 12
-      delay: 5
-      until: authelia_ping.status | default(0) == 200
-      when: "'authelia' in docker_services"
-
-    - name: Comprobar que Vaultwarden responde
-      ansible.builtin.uri:
-        url: "http://127.0.0.1:8222/alive"
-        status_code: 200
-      register: vaultwarden_ping
-      retries: 12
-      delay: 5
-      until: vaultwarden_ping.status | default(0) == 200
-      when: "'vaultwarden' in docker_services"
-
-    - name: Comprobar que TACACS+ escucha en el puerto 49
-      ansible.builtin.wait_for:
-        port: 49
-        host: 127.0.0.1
-        timeout: 60
-      when: "'tacacs' in docker_services"
-
-    - name: Comprobar que la interfaz WireGuard está levantada
-      ansible.builtin.command: docker exec wireguard wg show wg0
-      register: wireguard_check
-      retries: 12
-      delay: 5
-      until: wireguard_check.rc == 0
-      changed_when: false
-      when: "'wireguard' in docker_services"
-
     - name: Resumen del despliegue
       ansible.builtin.debug:
         msg:

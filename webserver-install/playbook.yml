@@ -1,0 +1,352 @@
+---
+- name: Instalar y configurar el servidor web central
+  hosts: webserver
+  become: true
+  vars_files:
+    - "{{ playbook_dir }}/../config.yml"
+  vars:
+    web_server: nginx
+    service_domain: lab.local
+    service_hostnames: {}
+    service_backend_urls: {}
+    enabled_web_services: []
+    ssl_enabled: true
+    ssl_certificate_path: /etc/ssl/infraestructura/server.crt
+    ssl_certificate_key_path: /etc/ssl/infraestructura/server.key
+    configure_vhosts: false
+    php_version: "{{ '8.2' if ansible_distribution_version is version('24.04', '<') else '8.3' }}"
+    php_fpm_socket: "{{ '/run/php/php' + php_version + '-fpm.sock' if ansible_os_family == 'Debian' else '/run/php-fpm/www.sock' }}"
+    _php_fpm_socket: "{{ php_fpm_socket }}"
+    _zabbix_php_version: "{{ '8.1' if ansible_os_family == 'Debian' and ansible_distribution_version is version('24.04', '<') else '8.3' }}"
+    _zabbix_php_fpm_socket: "{{ '/run/php/php' + _zabbix_php_version + '-fpm.sock' if ansible_os_family == 'Debian' else '/run/php-fpm/www.sock' }}"
+    vhost_templates:
+      netbox:
+        nginx: "{{ playbook_dir }}/../netbox-install/templates/nginx-netbox.conf.j2"
+        apache: "{{ playbook_dir }}/../netbox-install/templates/apache-netbox.conf.j2"
+      poweradmin:
+        nginx: "{{ playbook_dir }}/../powerdns-install/templates/nginx-poweradmin.conf.j2"
+        apache: "{{ playbook_dir }}/../powerdns-install/templates/apache-poweradmin.conf.j2"
+      graylog:
+        nginx: "{{ playbook_dir }}/../graylog-install/templates/nginx-graylog.conf.j2"
+        apache: "{{ playbook_dir }}/../graylog-install/templates/apache-graylog.conf.j2"
+      grafana:
+        nginx: "{{ playbook_dir }}/../grafana-install/templates/nginx-grafana.conf.j2"
+        apache: "{{ playbook_dir }}/../grafana-install/templates/apache-grafana.conf.j2"
+      authelia:
+        nginx: "{{ playbook_dir }}/../docker-services/authelia/nginx.conf.j2"
+        apache: "{{ playbook_dir }}/../docker-services/authelia/apache.conf.j2"
+      vaultwarden:
+        nginx: "{{ playbook_dir }}/../docker-services/vaultwarden/nginx.conf.j2"
+        apache: "{{ playbook_dir }}/../docker-services/vaultwarden/apache.conf.j2"
+      zabbix:
+        nginx: "{{ playbook_dir }}/../zabbix-install/templates/zabbix_nginx.conf.j2"
+        apache: "{{ playbook_dir }}/../zabbix-install/templates/apache-zabbix.conf.j2"
+      pandora:
+        nginx: "{{ playbook_dir }}/../pandora-install/templates/pandorafms_nginx.conf.j2"
+        apache: "{{ playbook_dir }}/../pandora-install/templates/apache-pandora.conf.j2"
+      cacti:
+        nginx: "{{ playbook_dir }}/../cacti-install/templates/cacti_nginx.conf.j2"
+        apache: "{{ playbook_dir }}/../cacti-install/templates/apache-cacti.conf.j2"
+
+  pre_tasks:
+    - name: Validar selección y nombres de servicios
+      ansible.builtin.assert:
+        that:
+          - web_server in ['nginx', 'apache']
+          - item in vhost_templates
+          - item in service_hostnames
+          - item in service_backend_urls
+        fail_msg: "Falta plantilla o nombre DNS para {{ item }}"
+      loop: "{{ enabled_web_services }}"
+      when: configure_vhosts
+
+    - name: Exigir al menos un servicio web
+      ansible.builtin.assert:
+        that: enabled_web_services | length > 0
+        fail_msg: "enabled_web_services está vacío; no se abriría ningún virtual host"
+      when: configure_vhosts
+
+  tasks:
+    - name: Instalar Nginx con soporte SSL y proxy
+      ansible.builtin.package:
+        name: nginx
+        state: present
+      when: web_server == 'nginx'
+
+    - name: Retirar Apache cuando se eligió Nginx
+      ansible.builtin.package:
+        name: "{{ 'apache2' if ansible_os_family == 'Debian' else 'httpd' }}"
+        state: absent
+      when: web_server == 'nginx'
+
+    - name: Instalar Apache y librerías SSL
+      ansible.builtin.package:
+        name: "{{ ['apache2', 'ssl-cert'] if ansible_os_family == 'Debian' else ['httpd', 'mod_ssl'] }}"
+        state: present
+      when: web_server == 'apache'
+
+    - name: Retirar Nginx cuando se eligió Apache
+      ansible.builtin.package:
+        name: nginx
+        state: absent
+      when: web_server == 'apache'
+
+    - name: Habilitar SSL y módulos de reverse proxy en Apache/Debian
+      ansible.builtin.command: a2enmod ssl proxy proxy_http proxy_fcgi proxy_wstunnel setenvif rewrite headers
+      register: apache_modules
+      changed_when: "'Enabling module' in apache_modules.stdout"
+      when: web_server == 'apache' and ansible_os_family == 'Debian'
+
+    - name: Crear directorios de configuración de Nginx
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/nginx/conf.d
+        - /etc/nginx/sites-available
+        - /etc/nginx/sites-enabled
+      when: web_server == 'nginx' and (ansible_os_family == 'Debian' or item == '/etc/nginx/conf.d')
+
+    - name: Generar virtual hosts de Nginx
+      ansible.builtin.template:
+        src: "{{ vhost_templates[item].nginx }}"
+        dest: "{{ '/etc/nginx/sites-available/' + item if ansible_os_family == 'Debian' else '/etc/nginx/conf.d/' + item + '.conf' }}"
+        mode: "0644"
+      loop: "{{ enabled_web_services }}"
+      when: configure_vhosts and web_server == 'nginx'
+
+    - name: Publicar rutas por IP para aplicaciones compatibles en Nginx
+      ansible.builtin.template:
+        src: templates/nginx-ip-paths.conf.j2
+        dest: "{{ '/etc/nginx/sites-available/00-ip-paths' if ansible_os_family == 'Debian' else '/etc/nginx/conf.d/00-ip-paths.conf' }}"
+        mode: "0644"
+      when:
+        - configure_vhosts
+        - web_server == 'nginx'
+        - "'cacti' in enabled_web_services"
+
+    - name: Activar rutas por IP de Nginx en Debian
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/00-ip-paths
+        dest: /etc/nginx/sites-enabled/00-ip-paths
+        state: link
+      when:
+        - configure_vhosts
+        - web_server == 'nginx'
+        - ansible_os_family == 'Debian'
+        - "'cacti' in enabled_web_services"
+
+    - name: Activar virtual hosts de Nginx en Debian
+      ansible.builtin.file:
+        src: "/etc/nginx/sites-available/{{ item }}"
+        dest: "/etc/nginx/sites-enabled/{{ item }}"
+        state: link
+      loop: "{{ enabled_web_services }}"
+      when: configure_vhosts and web_server == 'nginx' and ansible_os_family == 'Debian'
+
+    - name: Eliminar sitio predeterminado de Nginx
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      when: configure_vhosts and web_server == 'nginx' and ansible_os_family == 'Debian'
+
+    - name: Generar virtual hosts de Apache
+      ansible.builtin.template:
+        src: "{{ vhost_templates[item].apache }}"
+        dest: "{{ '/etc/apache2/sites-available/' + item + '.conf' if ansible_os_family == 'Debian' else '/etc/httpd/conf.d/' + item + '.conf' }}"
+        mode: "0644"
+      loop: "{{ enabled_web_services }}"
+      when: configure_vhosts and web_server == 'apache'
+
+    - name: Activar virtual hosts de Apache en Debian
+      ansible.builtin.command: "a2ensite {{ item }}"
+      register: apache_sites
+      changed_when: "'Enabling site' in apache_sites.stdout"
+      loop: "{{ enabled_web_services }}"
+      when: configure_vhosts and web_server == 'apache' and ansible_os_family == 'Debian'
+
+    - name: Desactivar VirtualHost predeterminado de Apache en Debian
+      ansible.builtin.command: a2dissite 000-default
+      register: apache_default_site
+      changed_when: "'Site 000-default disabled' in apache_default_site.stdout"
+      failed_when: false
+      when: configure_vhosts and web_server == 'apache' and ansible_os_family == 'Debian'
+
+    # ------------------------------------------------------------------
+    # TLS central: un certificado SAN y un vhost HTTPS por nombre.
+    # Cada vhost HTTPS reenvía al vhost HTTP correspondiente en localhost.
+    # ------------------------------------------------------------------
+    - name: Crear directorio privado para certificados
+      ansible.builtin.file:
+        path: "{{ ssl_certificate_path | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      when: configure_vhosts and ssl_enabled
+
+    - name: Generar certificado SAN autofirmado
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -x509
+          - -nodes
+          - -newkey
+          - rsa:4096
+          - -sha256
+          - -days
+          - "825"
+          - -keyout
+          - "{{ ssl_certificate_key_path }}"
+          - -out
+          - "{{ ssl_certificate_path }}"
+          - -subj
+          - "/CN={{ service_domain }}"
+          - -addext
+          - "subjectAltName={{ enabled_web_services | map('extract', service_hostnames) | map('regex_replace', '^(.*)$', 'DNS:\\1') | join(',') }}"
+      args:
+        creates: "{{ ssl_certificate_path }}"
+      when: configure_vhosts and ssl_enabled
+
+    - name: Proteger clave privada TLS
+      ansible.builtin.file:
+        path: "{{ ssl_certificate_key_path }}"
+        owner: root
+        group: root
+        mode: "0600"
+      when: configure_vhosts and ssl_enabled
+
+    - name: Generar virtual hosts TLS de Nginx
+      ansible.builtin.template:
+        src: templates/nginx-ssl-services.conf.j2
+        dest: "{{ '/etc/nginx/sites-available/00-ssl-services' if ansible_os_family == 'Debian' else '/etc/nginx/conf.d/00-ssl-services.conf' }}"
+        mode: "0644"
+      when: configure_vhosts and ssl_enabled and web_server == 'nginx'
+
+    - name: Activar virtual hosts TLS de Nginx en Debian
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/00-ssl-services
+        dest: /etc/nginx/sites-enabled/00-ssl-services
+        state: link
+      when: configure_vhosts and ssl_enabled and web_server == 'nginx' and ansible_os_family == 'Debian'
+
+    - name: Generar virtual hosts TLS de Apache
+      ansible.builtin.template:
+        src: templates/apache-ssl-services.conf.j2
+        dest: "{{ '/etc/apache2/sites-available/00-ssl-services.conf' if ansible_os_family == 'Debian' else '/etc/httpd/conf.d/00-ssl-services.conf' }}"
+        mode: "0644"
+      when: configure_vhosts and ssl_enabled and web_server == 'apache'
+
+    - name: Activar virtual hosts TLS de Apache en Debian
+      ansible.builtin.command: a2ensite 00-ssl-services
+      register: apache_ssl_site
+      changed_when: "'Enabling site' in apache_ssl_site.stdout"
+      when: configure_vhosts and ssl_enabled and web_server == 'apache' and ansible_os_family == 'Debian'
+
+    # ------------------------------------------------------------------
+    # SELinux (RHEL/Rocky): todos los vhosts hacen reverse proxy a servicios
+    # locales (gunicorn, php-fpm, Grafana, Graylog, contenedores Docker...),
+    # por lo que el servidor web necesita permiso para conectar por red.
+    # ------------------------------------------------------------------
+    - name: Instalar utilidades de administración de SELinux
+      ansible.builtin.dnf:
+        name: policycoreutils-python-utils
+        state: present
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Permitir al servidor web conectar con los backends (SELinux)
+      ansible.posix.seboolean:
+        name: "{{ item }}"
+        state: true
+        persistent: true
+      loop:
+        - httpd_can_network_connect
+        - httpd_can_network_connect_db
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Verificar soporte SSL de Nginx
+      ansible.builtin.shell: "set -o pipefail && nginx -V 2>&1 | grep -q -- --with-http_ssl_module"
+      args:
+        executable: /bin/bash
+      changed_when: false
+      when: web_server == 'nginx'
+
+    - name: Validar configuración de Nginx
+      ansible.builtin.command: nginx -t
+      changed_when: false
+      when: web_server == 'nginx'
+
+    - name: Verificar módulos SSL y proxy de Apache
+      ansible.builtin.shell: >-
+        set -o pipefail &&
+        modules="$({{ 'apache2ctl' if ansible_os_family == 'Debian' else 'httpd' }} -M 2>&1)" &&
+        for module in ssl_module proxy_module proxy_http_module proxy_fcgi_module proxy_wstunnel_module headers_module; do
+          grep -q "$module" <<< "$modules" || exit 1;
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+      when: web_server == 'apache'
+
+    - name: Validar configuración de Apache
+      ansible.builtin.command: "{{ 'apache2ctl' if ansible_os_family == 'Debian' else 'httpd' }} -t"
+      changed_when: false
+      when: web_server == 'apache'
+
+    - name: Habilitar e iniciar el único servicio web seleccionado
+      ansible.builtin.systemd:
+        name: "{{ 'nginx' if web_server == 'nginx' else ('apache2' if ansible_os_family == 'Debian' else 'httpd') }}"
+        state: restarted
+        enabled: true
+        daemon_reload: true
+
+    - name: Recopilar estado del firewall
+      ansible.builtin.service_facts:
+
+    - name: Abrir HTTP y HTTPS en UFW
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop: ["80", "443"]
+      when:
+        - ansible_os_family == 'Debian'
+        - "'ufw.service' in ansible_facts.services"
+        - ansible_facts.services['ufw.service'].state == 'running'
+
+    - name: Abrir HTTP y HTTPS en firewalld
+      ansible.posix.firewalld:
+        service: "{{ item }}"
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: [http, https]
+      when:
+        - ansible_os_family == 'RedHat'
+        - "'firewalld.service' in ansible_facts.services"
+        - ansible_facts.services['firewalld.service'].state == 'running'
+
+    - name: Confirmar listeners HTTP y HTTPS
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ item }}"
+        timeout: 10
+      loop: "{{ [80, 443] if (configure_vhosts and ssl_enabled) else [80] }}"
+
+    - name: Recopilar estado final del servicio web
+      ansible.builtin.service_facts:
+
+    - name: Confirmar que el servicio web está activo y habilitado
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services[web_service_unit + '.service'].state == 'running'
+          - ansible_facts.services[web_service_unit + '.service'].status == 'enabled'
+        fail_msg: "{{ web_service_unit }} no quedó activo y habilitado"
+      vars:
+        web_service_unit: "{{ 'nginx' if web_server == 'nginx' else ('apache2' if ansible_os_family == 'Debian' else 'httpd') }}"

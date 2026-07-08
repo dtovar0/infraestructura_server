@@ -1,9 +1,9 @@
 # {{ ansible_managed }}
 server {
-    listen 80 default_server;
-    listen [::]:80 default_server;
+    listen 80;
+    listen [::]:80;
 
-    server_name _;
+    server_name {{ service_hostnames.poweradmin }};
 
     root /var/www/poweradmin;
     index index.php;

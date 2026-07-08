@@ -1,0 +1,52 @@
+# Archivo administrado por Ansible. No editar manualmente.
+# Formato clásico: lo leen tanto pdns-recursor 4.x como 5.x
+# (el formato recursor.yml solo existe desde la 5.0).
+# dnsdist atiende el puerto 53 y reenvía aquí.
+local-address=127.0.0.1
+local-port={{ pdns_recursor_port }}
+allow-from={{ recursor_allow_from | join(', ') }}
+# Sin esto, los clientes que piden validación (dig manda el bit AD por
+# defecto) reciben SERVFAIL para las zonas privadas: la raíz pública
+# prueba que el TLD interno no existe y la respuesta se marca bogus.
+dnssec=off
+
+version-string=dns-anon
+edns-outgoing-bufsize=1232
+daemon=yes
+security-poll-suffix=
+setgid=pdns-recursor
+setuid=pdns-recursor
+
+threads=2
+max-mthreads=2
+
+#loglevel=9
+#trace=yes
+
+############################################
+# SECURITY (ANTI AMPLIFICATION)
+############################################
+
+serve-rfc1918=no
+
+#limit abuse
+max-qperq=500
+max-recursion-depth=20
+any-to-tcp=yes
+max-tcp-per-client=1000
+network-timeout=1500
+
+# protects reflection attacks
+spoof-nearmiss-max=20
+
+############################################
+# CACHE
+############################################
+
+max-cache-entries=10000000
+packetcache-ttl=30
+max-cache-ttl=300
+{% if pdns_zones | default([]) | length > 0 %}
+forward-zones={% for zone in pdns_zones %}{{ zone }}=127.0.0.1:{{ pdns_auth_port }}{% if not loop.last %}, {% endif %}{% endfor %}
+
+{% endif %}

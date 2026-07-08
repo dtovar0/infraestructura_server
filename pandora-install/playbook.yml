@@ -1,0 +1,505 @@
+---
+# Instalación de Pandora Open (servidor + consola + agente) desde el
+# repositorio oficial https://github.com/pandorafms/pandora-open
+# Soporta: Enterprise Linux 9 y Ubuntu Server 22.04/24.04
+#
+# El "make install" oficial ejecuta extra/pandora_deploy.sh, pensado para un
+# appliance dedicado: instala su propio Apache, mysql-server, Docker y Chrome,
+# desactiva SELinux, ufw y apparmor, y detiene el Docker del sistema. Todo eso
+# rompería este stack integrado, así que este playbook replica únicamente los
+# pasos necesarios del script (consola, servidor, agente y base de datos)
+# respetando MariaDB, el servidor web central y SELinux.
+#
+# Uso:
+#   ansible-playbook -i inventory.ini playbook.yml -K
+
+- name: Instalar Pandora Open
+  hosts: pandora
+  become: true
+
+  vars_files:
+    - "{{ playbook_dir }}/../config.yml"
+
+  vars:
+    pandora_open_repo: "https://github.com/pandorafms/pandora-open.git"
+    pandora_open_dir: /usr/local/src/pandora-open
+    pandora_console_dir: /var/www/html/pandora_console
+    pandora_db_name: pandora
+    pandora_db_user: pandora
+    pandora_admin_password: "admin"
+    pandora_db_password: "{{ lookup('password', playbook_dir + '/credentials/pandora_db_password length=32 chars=ascii_letters,digits') }}"
+
+    _mysql_socket: "{{ '/var/run/mysqld/mysqld.sock' if ansible_os_family == 'Debian' else '/var/lib/mysql/mysql.sock' }}"
+    # Pandora Open requiere PHP >= 8.2 (en Ubuntu 22.04 se instala del PPA ondrej)
+    _php_version: "{{ '8.2' if ansible_distribution_version is version('24.04', '<') else '8.3' }}"
+    _php_fpm_service: "{{ 'php' + _php_version + '-fpm' if ansible_os_family == 'Debian' else 'php-fpm' }}"
+    _php_fpm_socket: "{{ '/run/php/php' + _php_version + '-fpm.sock' if ansible_os_family == 'Debian' else '/run/php-fpm/www.sock' }}"
+    _php_fpm_user: "{{ 'www-data' if ansible_os_family == 'Debian' else 'apache' }}"
+
+  pre_tasks:
+    - name: Verificar que la distribución está soportada
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family in ['RedHat', 'Debian']
+          - ansible_os_family != 'RedHat' or ansible_distribution_major_version == '9'
+        fail_msg: "Distribución no soportada: {{ ansible_distribution }}"
+
+  tasks:
+    # ------------------------------------------------------------------
+    # Repositorios y paquetes
+    # ------------------------------------------------------------------
+    - name: Instalar dependencias (Ubuntu)
+      ansible.builtin.apt:
+        name:
+          # herramientas de construcción del procedimiento oficial
+          - make
+          - tar
+          - git
+          - git-lfs
+          - rsync
+          - nano
+          - sed
+          # base de datos y utilidades
+          - python3-pymysql
+          - acl
+          - cron
+          - graphviz
+          - whois
+          - postfix
+          # dependencias del servidor (Perl)
+          - perl
+          - libdbi-perl
+          - libdbd-mysql-perl
+          - libjson-perl
+          - libnetaddr-ip-perl
+          - libio-socket-ssl-perl
+          - libio-socket-inet6-perl
+          - libnet-telnet-perl
+          - libxml-simple-perl
+          - libxml-twig-perl
+          - libgeo-ip-perl
+          - snmp
+          - snmpd
+          - nmap
+          - fping
+          - arping
+          - expect
+          - net-tools
+          - unzip
+          - sudo
+          - inetutils-ping
+        state: present
+        update_cache: true
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+      when: ansible_os_family == 'Debian'
+
+    - name: Comprobar si el repositorio CRB está habilitado (RHEL/Rocky)
+      ansible.builtin.shell: dnf -q repolist --enabled | grep -iq '^crb'
+      register: pandora_crb_check
+      changed_when: false
+      failed_when: false
+      when: ansible_os_family == 'RedHat'
+
+    # Varias dependencias Perl (perl-XML-Twig, etc.) viven en CRB/EPEL;
+    # el instalador oficial también lo habilita.
+    - name: Habilitar repositorio CRB (RHEL/Rocky)
+      ansible.builtin.command: dnf config-manager --set-enabled crb
+      changed_when: true
+      when:
+        - ansible_os_family == 'RedHat'
+        - pandora_crb_check.rc != 0
+
+    - name: Instalar EPEL (RHEL/Rocky)
+      ansible.builtin.dnf:
+        name: epel-release
+        state: present
+      when: ansible_os_family == 'RedHat'
+
+    - name: Instalar dependencias (RHEL/Rocky)
+      ansible.builtin.dnf:
+        name:
+          # herramientas de construcción del procedimiento oficial
+          - make
+          - tar
+          - git
+          - git-lfs
+          - rsync
+          - nano
+          - sed
+          # base de datos y utilidades
+          - python3-PyMySQL
+          - acl
+          - cronie
+          - graphviz
+          - whois
+          - postfix
+          - policycoreutils-python-utils
+          # dependencias del servidor (Perl)
+          - perl
+          - perl-DBI
+          - perl-DBD-MySQL
+          - perl-JSON
+          - perl-Encode
+          - perl-NetAddr-IP
+          - perl-IO-Socket-SSL
+          - perl-IO-Socket-INET6
+          - perl-Net-Telnet
+          - perl-XML-Simple
+          - perl-XML-Twig
+          - perl-Sys-Syslog
+          - perl-IO-Compress
+          - net-snmp
+          - net-snmp-utils
+          - nmap
+          - fping
+          - expect
+          - net-tools
+          - unzip
+          - sudo
+        state: present
+      when: ansible_os_family == 'RedHat'
+
+    # ------------------------------------------------------------------
+    # Código fuente (el repo usa Git LFS para algunos binarios)
+    # ------------------------------------------------------------------
+    - name: Inicializar Git LFS
+      ansible.builtin.command: git lfs install
+      changed_when: false
+
+    - name: Clonar o actualizar Pandora Open
+      ansible.builtin.git:
+        repo: "{{ pandora_open_repo }}"
+        dest: "{{ pandora_open_dir }}"
+        update: true
+      register: pandora_open_checkout
+
+    # ------------------------------------------------------------------
+    # MariaDB (base compartida del stack; no se instala mysql-server)
+    # ------------------------------------------------------------------
+    - name: Comprobar que MariaDB compartido está disponible
+      ansible.builtin.wait_for:
+        path: "{{ _mysql_socket }}"
+        timeout: 10
+
+    - name: Crear base de datos de Pandora
+      community.mysql.mysql_db:
+        name: "{{ pandora_db_name }}"
+        encoding: utf8mb4
+        state: present
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+
+    - name: Crear usuario de base de datos
+      community.mysql.mysql_user:
+        name: "{{ pandora_db_user }}"
+        password: "{{ pandora_db_password }}"
+        host: "{{ item }}"
+        priv: "{{ pandora_db_name }}.*:ALL"
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      loop:
+        - localhost
+        - 127.0.0.1
+      no_log: true
+
+    - name: Comprobar si el esquema ya está cargado
+      community.mysql.mysql_query:
+        login_db: "{{ pandora_db_name }}"
+        query: "SHOW TABLES LIKE 'tagente'"
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      register: pandora_schema_check
+
+    - name: Cargar esquema de Pandora (pandoradb.sql)
+      community.mysql.mysql_db:
+        name: "{{ pandora_db_name }}"
+        state: import
+        target: "{{ pandora_open_dir }}/pandora_console/pandoradb.sql"
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      when: pandora_schema_check.rowcount[0] == 0
+
+    - name: Cargar datos iniciales de Pandora (pandoradb_data.sql)
+      community.mysql.mysql_db:
+        name: "{{ pandora_db_name }}"
+        state: import
+        target: "{{ pandora_open_dir }}/pandora_console/pandoradb_data.sql"
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      when: pandora_schema_check.rowcount[0] == 0
+
+    - name: Establecer la contraseña del usuario admin de la consola
+      community.mysql.mysql_query:
+        login_db: "{{ pandora_db_name }}"
+        query: "UPDATE tusuario SET password = MD5(%s) WHERE id_user = 'admin'"
+        positional_args:
+          - "{{ pandora_admin_password }}"
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      no_log: true
+      when: pandora_schema_check.rowcount[0] == 0
+
+    # ------------------------------------------------------------------
+    # Consola (nginx/apache central + PHP-FPM; no se instala Apache propio)
+    # ------------------------------------------------------------------
+    - name: Copiar la consola a {{ pandora_console_dir }}
+      ansible.builtin.command: >-
+        rsync -a --itemize-changes
+        --exclude=.git
+        --exclude=include/config.php
+        --exclude=install.php
+        {{ pandora_open_dir }}/pandora_console/ {{ pandora_console_dir }}/
+      register: pandora_console_sync
+      changed_when: pandora_console_sync.stdout | length > 0
+
+    - name: Marcar el instalador web como completado
+      ansible.builtin.copy:
+        content: "Instalación gestionada por Ansible.\n"
+        dest: "{{ pandora_console_dir }}/install.done"
+        mode: "0644"
+
+    - name: Configurar config.php de la consola
+      ansible.builtin.template:
+        src: templates/pandora_config.php.j2
+        dest: "{{ pandora_console_dir }}/include/config.php"
+        owner: "{{ _php_fpm_user }}"
+        group: "{{ _php_fpm_user }}"
+        mode: "0600"
+      no_log: true
+
+    - name: Dar la propiedad de la consola al usuario de PHP-FPM
+      ansible.builtin.file:
+        path: "{{ pandora_console_dir }}"
+        state: directory
+        owner: "{{ _php_fpm_user }}"
+        group: "{{ _php_fpm_user }}"
+        recurse: true
+
+    - name: Ajustar límites de PHP requeridos por la consola
+      ansible.builtin.copy:
+        dest: "{{ '/etc/php/' + _php_version + '/fpm/conf.d/99-pandora.ini' if ansible_os_family == 'Debian' else '/etc/php.d/99-pandora.ini' }}"
+        content: |
+          ; Gestionado por Ansible: requisitos de la consola de Pandora Open
+          max_execution_time = 0
+          max_input_time = -1
+          memory_limit = 800M
+          upload_max_filesize = 800M
+          post_max_size = 800M
+        mode: "0644"
+      notify: Reiniciar PHP-FPM
+
+    - name: Comprobar que PHP-FPM compartido está disponible
+      ansible.builtin.wait_for:
+        path: "{{ _php_fpm_socket }}"
+        timeout: 10
+
+    # ------------------------------------------------------------------
+    # Servidor
+    # ------------------------------------------------------------------
+    - name: Crear usuario de sistema pandora
+      ansible.builtin.user:
+        name: pandora
+        shell: /usr/sbin/nologin
+        create_home: false
+
+    - name: Comprobar si el servidor ya está instalado
+      ansible.builtin.stat:
+        path: /usr/bin/pandora_server
+      register: pandora_server_binary
+
+    - name: Instalar Pandora Server
+      ansible.builtin.command: ./pandora_server_installer --install
+      args:
+        chdir: "{{ pandora_open_dir }}/pandora_server"
+      when: pandora_open_checkout.changed or not pandora_server_binary.stat.exists
+
+    - name: Configurar acceso a la base en pandora_server.conf
+      ansible.builtin.lineinfile:
+        path: /etc/pandora/pandora_server.conf
+        regexp: '^\s*#?\s*{{ item.key }}\s'
+        line: "{{ item.key }} {{ item.value }}"
+      loop:
+        - { key: dbname, value: "{{ pandora_db_name }}" }
+        - { key: dbuser, value: "{{ pandora_db_user }}" }
+        - { key: dbpass, value: "{{ pandora_db_password }}" }
+        - { key: dbhost, value: "127.0.0.1" }
+      loop_control:
+        label: "{{ item.key }}"
+      no_log: true
+      notify: Reiniciar Pandora Server
+
+    - name: Dar permisos de configuración remota al usuario de PHP-FPM
+      ansible.builtin.lineinfile:
+        path: /etc/pandora/pandora_server.conf
+        regexp: '^group\s'
+        line: "group {{ _php_fpm_user }}"
+      notify: Reiniciar Pandora Server
+
+    - name: Permitir a la consola leer los logs del servidor
+      ansible.builtin.file:
+        path: /var/log/pandora
+        state: directory
+        owner: pandora
+        group: "{{ _php_fpm_user }}"
+        mode: "2775"
+
+    - name: Comprobar si existe /usr/sbin/fping
+      ansible.builtin.stat:
+        path: /usr/sbin/fping
+      register: fping_sbin
+
+    - name: Enlazar fping en /usr/sbin (el servidor lo busca ahí)
+      ansible.builtin.file:
+        src: /usr/bin/fping
+        dest: /usr/sbin/fping
+        state: link
+      when: not fping_sbin.stat.exists
+
+    - name: Arrancar y habilitar Pandora Server
+      ansible.builtin.systemd:
+        name: pandora_server
+        state: started
+        enabled: true
+
+    - name: Arrancar y habilitar Tentacle Server
+      ansible.builtin.systemd:
+        name: tentacle_serverd
+        state: started
+        enabled: true
+
+    # ------------------------------------------------------------------
+    # Agente local
+    # ------------------------------------------------------------------
+    - name: Comprobar si el agente ya está instalado
+      ansible.builtin.stat:
+        path: /usr/bin/pandora_agent
+      register: pandora_agent_binary
+
+    - name: Instalar Pandora Agent
+      ansible.builtin.command: ./pandora_agent_installer --install
+      args:
+        chdir: "{{ pandora_open_dir }}/pandora_agent/unix"
+      when: pandora_open_checkout.changed or not pandora_agent_binary.stat.exists
+
+    - name: Habilitar configuración remota del agente
+      ansible.builtin.lineinfile:
+        path: /etc/pandora/pandora_agent.conf
+        regexp: '^\s*#?\s*remote_config\s'
+        line: "remote_config 1"
+      failed_when: false
+
+    - name: Arrancar y habilitar Pandora Agent
+      ansible.builtin.systemd:
+        name: pandora_agent_daemon
+        state: started
+        enabled: true
+      ignore_errors: true
+
+    # ------------------------------------------------------------------
+    # Tareas programadas de mantenimiento
+    # ------------------------------------------------------------------
+    - name: Programar cron.php de la consola (cada minuto)
+      ansible.builtin.cron:
+        name: "Pandora Open Console cron"
+        user: root
+        job: >-
+          wget -q -O - --no-check-certificate
+          --header 'Host: {{ service_hostnames.pandora | default('localhost') }}'
+          http://127.0.0.1/pandora_console/cron.php
+          >> {{ pandora_console_dir }}/log/cron.log 2>&1
+
+    # ------------------------------------------------------------------
+    # SELinux (RHEL/Rocky): se mantiene activo, a diferencia del deploy oficial
+    # ------------------------------------------------------------------
+    - name: Permitir a PHP-FPM conectar con la base de datos (SELinux)
+      ansible.posix.seboolean:
+        name: "{{ item }}"
+        state: true
+        persistent: true
+      loop:
+        - httpd_can_network_connect
+        - httpd_can_network_connect_db
+        - httpd_can_sendmail
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Etiquetar la consola como escribible para PHP-FPM (SELinux)
+      community.general.sefcontext:
+        target: "{{ pandora_console_dir }}(/.*)?"
+        setype: httpd_sys_rw_content_t
+        state: present
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_selinux.status | default('disabled') == 'enabled'
+      register: pandora_sefcontext
+
+    - name: Aplicar contexto SELinux a la consola
+      ansible.builtin.command: restorecon -R {{ pandora_console_dir }}
+      when: pandora_sefcontext is changed
+
+    - name: Forzar handlers pendientes
+      ansible.builtin.meta: flush_handlers
+
+    # ------------------------------------------------------------------
+    # Firewall (solo si firewalld/ufw ya están activos; no se desactivan)
+    # ------------------------------------------------------------------
+    - name: Recopilar estado de los servicios
+      ansible.builtin.service_facts:
+
+    - name: Abrir puertos en firewalld (RHEL/Rocky)
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        permanent: true
+        immediate: true
+        state: enabled
+      loop:
+        - 80/tcp
+        - 41121/tcp
+      when:
+        - ansible_os_family == 'RedHat'
+        - "'firewalld.service' in ansible_facts.services | default({})"
+        - ansible_facts.services['firewalld.service'].state == 'running'
+
+    - name: Abrir puertos en ufw (Ubuntu)
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop:
+        - "80"
+        - "41121"
+      when:
+        - ansible_os_family == 'Debian'
+        - "'ufw.service' in ansible_facts.services | default({})"
+        - ansible_facts.services['ufw.service'].state == 'running'
+
+    # ------------------------------------------------------------------
+    # Comprobaciones
+    # ------------------------------------------------------------------
+    - name: Resumen de la instalación
+      ansible.builtin.debug:
+        msg:
+          - "Pandora Open instalado."
+          - "Console: http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}/pandora_console/"
+          - "Usuario: admin / Contraseña: {{ pandora_admin_password }}"
+          - "Servidor de datos (Tentacle) escuchando en puerto 41121"
+
+  handlers:
+    - name: Reiniciar Pandora Server
+      ansible.builtin.systemd:
+        name: pandora_server
+        state: restarted
+      ignore_errors: true
+
+    - name: Reiniciar PHP-FPM
+      ansible.builtin.systemd:
+        name: "{{ _php_fpm_service }}"
+        state: restarted

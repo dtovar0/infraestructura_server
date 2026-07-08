@@ -1,0 +1,572 @@
+---
+- name: Paso 02 | Instalar Cacti en Rocky Linux 9
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    cacti_version: "1.2.31"
+    cacti_db_name: cactidb
+    cacti_install_root: /var/www
+    cacti_path: "{{ cacti_install_root }}/cacti"
+    cacti_release_path: "{{ cacti_install_root }}/cacti-{{ cacti_version }}"
+    cacti_archive: "/var/cache/cacti-{{ cacti_version }}.tar.gz"
+    cacti_download_url: >-
+      https://files.cacti.net/cacti/linux/cacti-{{ cacti_version }}.tar.gz
+    mysql_socket: /var/lib/mysql/mysql.sock
+    cacti_web_user: nginx
+    cacti_web_group: nginx
+    cacti_php_fpm_pool: /etc/php-fpm.d/www.conf
+    cacti_credentials_file: "{{ playbook_dir }}/../credentials/cacti.yml"
+    cacti_php_memory_limit: 512M
+    cacti_php_max_execution_time: 60
+    cacti_innodb_buffer_pool_size: 1G
+    cacti_innodb_buffer_pool_instances: 4
+    cacti_innodb_read_io_threads: 32
+    cacti_innodb_write_io_threads: 16
+    cacti_innodb_io_capacity: 5000
+    cacti_innodb_io_capacity_max: 10000
+    cacti_mysql_join_buffer_size: 8M
+    cacti_mysql_sort_buffer_size: 4M
+
+  pre_tasks:
+    # MySQL lo instala el paso 01-pandora; su root tiene la contraseña
+    # guardada en credentials/pandora.yml.
+    - name: Cargar credenciales de Pandora (root de MySQL)
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../credentials/pandora.yml"
+      no_log: true
+
+    - name: Crear el directorio local de credenciales
+      ansible.builtin.file:
+        path: "{{ cacti_credentials_file | dirname }}"
+        state: directory
+        mode: "0700"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: Crear las credenciales de Cacti la primera vez
+      ansible.builtin.copy:
+        dest: "{{ cacti_credentials_file }}"
+        mode: "0600"
+        force: false
+        content: |
+          ---
+          cacti_db_user: usr_cacti
+          cacti_db_password: "{{ lookup('password', '/dev/null length=32 chars=ascii_letters,digits') }}"
+          cacti_admin_user: admin
+          cacti_admin_password: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+      delegate_to: localhost
+      become: false
+      run_once: true
+      no_log: true
+
+    - name: Cargar usuarios y contraseñas de Cacti
+      ansible.builtin.include_vars:
+        file: "{{ cacti_credentials_file }}"
+      no_log: true
+
+    - name: Validar Rocky Linux 9
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Rocky'
+          - ansible_facts.distribution_major_version == '9'
+        fail_msg: >-
+          Este paso requiere Rocky Linux 9.x; se detectó
+          {{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}.
+
+  tasks:
+    - name: Instalar dependencias exclusivas de Cacti
+      ansible.builtin.dnf:
+        name:
+          - acl
+          - cronie
+          - net-snmp-utils
+          - policycoreutils-python-utils
+          - php-gmp
+          - php-snmp
+          - python3-PyMySQL
+          - rrdtool
+        state: present
+
+    - name: Comprobar que MySQL está iniciado
+      ansible.builtin.systemd_service:
+        name: mysqld
+        enabled: true
+        state: started
+
+    - name: Configurar parámetros MySQL requeridos por Cacti
+      ansible.builtin.copy:
+        dest: /etc/my.cnf.d/cacti.cnf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Archivo administrado por Ansible. No editar manualmente.
+          [mysqld]
+          innodb_file_per_table = ON
+          innodb_buffer_pool_size = {{ cacti_innodb_buffer_pool_size }}
+          innodb_buffer_pool_instances = {{ cacti_innodb_buffer_pool_instances }}
+          innodb_flush_method = O_DIRECT
+          innodb_flush_log_at_timeout = 3
+          innodb_read_io_threads = {{ cacti_innodb_read_io_threads }}
+          innodb_write_io_threads = {{ cacti_innodb_write_io_threads }}
+          innodb_io_capacity = {{ cacti_innodb_io_capacity }}
+          innodb_io_capacity_max = {{ cacti_innodb_io_capacity_max }}
+          max_heap_table_size = 128M
+          tmp_table_size = 128M
+          join_buffer_size = {{ cacti_mysql_join_buffer_size }}
+          sort_buffer_size = {{ cacti_mysql_sort_buffer_size }}
+          collation-server = utf8mb4_unicode_ci
+          character-set-server = utf8mb4
+          max_allowed_packet = 64M
+      notify: Reiniciar MySQL
+
+    - name: Configurar memory_limit requerido por Cacti
+      ansible.builtin.lineinfile:
+        path: /etc/php.ini
+        regexp: '^\s*memory_limit\s*='
+        line: "memory_limit = {{ cacti_php_memory_limit }}"
+        backup: true
+      notify: Reiniciar PHP-FPM
+
+    - name: Configurar max_execution_time requerido por Cacti
+      ansible.builtin.lineinfile:
+        path: /etc/php.ini
+        regexp: '^\s*max_execution_time\s*='
+        line: "max_execution_time = {{ cacti_php_max_execution_time }}"
+        backup: true
+      notify: Reiniciar PHP-FPM
+
+    - name: Configurar el pool de PHP-FPM para ejecutarse como nginx
+      ansible.builtin.lineinfile:
+        path: "{{ cacti_php_fpm_pool }}"
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        backup: true
+      loop:
+        - regexp: '^\s*user\s*='
+          line: "user = {{ cacti_web_user }}"
+        - regexp: '^\s*group\s*='
+          line: "group = {{ cacti_web_group }}"
+        - regexp: '^\s*;?\s*listen\.owner\s*='
+          line: "listen.owner = {{ cacti_web_user }}"
+        - regexp: '^\s*;?\s*listen\.group\s*='
+          line: "listen.group = {{ cacti_web_group }}"
+        - regexp: '^\s*;?\s*listen\.mode\s*='
+          line: "listen.mode = 0660"
+        - regexp: '^\s*;?\s*listen\.acl_users\s*='
+          line: ";listen.acl_users ="
+        - regexp: '^\s*;?\s*listen\.acl_groups\s*='
+          line: ";listen.acl_groups ="
+      notify: Reiniciar PHP-FPM
+
+    - name: Aplicar la configuración de MySQL antes de crear la base
+      ansible.builtin.meta: flush_handlers
+
+    - name: Esperar el socket local de MySQL
+      ansible.builtin.wait_for:
+        path: "{{ mysql_socket }}"
+        timeout: 30
+
+    - name: Validar acceso administrativo local a MySQL
+      block:
+        - name: Ejecutar una consulta de prueba como root por socket
+          community.mysql.mysql_query:
+            login_unix_socket: "{{ mysql_socket }}"
+            login_user: root
+            login_password: "{{ pandora_db_root_password }}"
+            login_db: mysql
+            query: SELECT 1 AS connection_ok
+          register: mysql_connection_test
+          changed_when: false
+
+        - name: Confirmar que MySQL respondió correctamente
+          ansible.builtin.assert:
+            that:
+              - mysql_connection_test.query_result[0][0].connection_ok | int == 1
+            success_msg: Acceso local a MySQL validado correctamente.
+            fail_msg: MySQL respondió, pero la consulta de validación no fue correcta.
+      rescue:
+        - name: Detener la instalación si no se puede administrar MySQL
+          ansible.builtin.fail:
+            msg: >-
+              No fue posible acceder a MySQL como root mediante el socket
+              {{ mysql_socket }} sin contraseña. Verifica que mysqld esté activo
+              y que root conserve la autenticación local antes de instalar Cacti.
+
+    - name: Comprobar objetos existentes de Cacti en MySQL
+      community.mysql.mysql_query:
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+        login_db: mysql
+        query: >-
+          SELECT
+            EXISTS(SELECT 1 FROM information_schema.schemata
+                   WHERE schema_name = %s) AS database_exists,
+            EXISTS(SELECT 1 FROM mysql.user
+                   WHERE User = %s) AS user_exists
+        positional_args:
+          - "{{ cacti_db_name }}"
+          - "{{ cacti_db_user }}"
+      register: cacti_mysql_presence
+      changed_when: false
+      no_log: true
+
+    - name: Comprobar archivos instalados de Cacti
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: false
+      loop:
+        - "{{ cacti_path }}"
+        - "{{ cacti_release_path }}"
+        - /etc/nginx/default.d/cacti.conf
+      register: cacti_file_presence
+
+    - name: Determinar si Cacti ya está presente
+      ansible.builtin.set_fact:
+        cacti_installation_present: >-
+          {{
+            (cacti_mysql_presence.query_result[0][0].database_exists | int == 1)
+            or (cacti_mysql_presence.query_result[0][0].user_exists | int == 1)
+            or (cacti_file_presence.results
+                | map(attribute='stat.exists') | select('equalto', true)
+                | list | length > 0)
+          }}
+
+    - name: Informar que Cacti existente será reconstruido automáticamente
+      ansible.builtin.debug:
+        msg: >-
+          Se detectó Cacti. Se eliminarán automáticamente el usuario MySQL,
+          la base {{ cacti_db_name }}, la configuración Nginx y sus archivos
+          para realizar una instalación limpia.
+      when: cacti_installation_present | bool
+
+    - name: Eliminar el usuario local de Cacti antes de sobrescribir
+      community.mysql.mysql_user:
+        name: "{{ cacti_db_user }}"
+        host: localhost
+        state: absent
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+      when: cacti_installation_present | bool
+      no_log: true
+
+    - name: Eliminar cactidb y todas sus tablas antes de sobrescribir
+      community.mysql.mysql_db:
+        name: "{{ cacti_db_name }}"
+        state: absent
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+      when: cacti_installation_present | bool
+
+    - name: Eliminar configuración y archivos existentes de Cacti
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/nginx/default.d/cacti.conf
+        - "{{ cacti_path }}"
+        - "{{ cacti_release_path }}"
+        - "{{ cacti_archive }}"
+      when: cacti_installation_present | bool
+
+    - name: Crear la base de datos cactidb
+      community.mysql.mysql_db:
+        name: "{{ cacti_db_name }}"
+        encoding: utf8mb4
+        collation: utf8mb4_unicode_ci
+        state: present
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+
+    - name: Consultar cuentas no locales existentes del usuario Cacti
+      community.mysql.mysql_query:
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+        login_db: mysql
+        query: >-
+          SELECT Host FROM mysql.user
+          WHERE User = %s AND Host NOT IN ('localhost')
+        positional_args:
+          - "{{ cacti_db_user }}"
+      register: cacti_remote_accounts
+      no_log: true
+
+    - name: Eliminar cuentas no locales del usuario Cacti
+      community.mysql.mysql_user:
+        name: "{{ cacti_db_user }}"
+        host: "{{ item.Host }}"
+        state: absent
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+      loop: "{{ cacti_remote_accounts.query_result[0] | default([]) }}"
+      no_log: true
+
+    - name: Crear usr_cacti@localhost con acceso completo a cactidb
+      community.mysql.mysql_user:
+        name: "{{ cacti_db_user }}"
+        host: localhost
+        password: "{{ cacti_db_password }}"
+        priv: "{{ cacti_db_name }}.*:ALL/mysql.time_zone_name:SELECT"
+        append_privs: false
+        state: present
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+      no_log: true
+
+    - name: Comprobar si las zonas horarias de MySQL están cargadas
+      community.mysql.mysql_query:
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+        login_db: mysql
+        query: SELECT COUNT(*) AS total FROM time_zone_name
+      register: mysql_timezone_count
+
+    - name: Cargar las zonas horarias del sistema en MySQL
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail && mysql_tzinfo_to_sql /usr/share/zoneinfo |
+          mysql --protocol=socket --socket={{ mysql_socket }} -u root mysql
+        executable: /bin/bash
+      environment:
+        MYSQL_PWD: "{{ pandora_db_root_password }}"
+      when: mysql_timezone_count.query_result[0][0].total | int == 0
+      no_log: true
+
+    - name: Descargar Cacti
+      ansible.builtin.get_url:
+        url: "{{ cacti_download_url }}"
+        dest: "{{ cacti_archive }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Extraer Cacti
+      ansible.builtin.unarchive:
+        src: "{{ cacti_archive }}"
+        dest: "{{ cacti_install_root }}"
+        remote_src: true
+        creates: "{{ cacti_release_path }}/index.php"
+
+    - name: Renombrar la carpeta extraída de Cacti
+      ansible.builtin.command:
+        argv:
+          - mv
+          - "{{ cacti_release_path }}"
+          - "{{ cacti_path }}"
+        creates: "{{ cacti_path }}"
+        removes: "{{ cacti_release_path }}"
+
+    - name: Preparar directorios escribibles de Cacti
+      ansible.builtin.file:
+        path: "{{ cacti_path }}/{{ item }}"
+        state: directory
+        owner: "{{ cacti_web_user }}"
+        group: "{{ cacti_web_group }}"
+        mode: "0775"
+        recurse: true
+      loop:
+        - cache
+        - log
+        - rra
+        - resource
+        - scripts
+
+    # La consola exige poder escribir cacti.log; se crea desde aquí para
+    # que nunca quede con dueño root (p. ej. por un poller ejecutado a mano).
+    - name: Asegurar que el log de Cacti existe y es escribible
+      ansible.builtin.file:
+        path: "{{ cacti_path }}/log/cacti.log"
+        state: touch
+        owner: "{{ cacti_web_user }}"
+        group: "{{ cacti_web_group }}"
+        mode: "0664"
+        access_time: preserve
+        modification_time: preserve
+
+    - name: Comprobar si el esquema de Cacti ya está cargado
+      community.mysql.mysql_query:
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+        login_db: "{{ cacti_db_name }}"
+        query: SHOW TABLES LIKE 'host'
+      register: cacti_schema
+
+    - name: Importar el esquema inicial de Cacti
+      community.mysql.mysql_db:
+        name: "{{ cacti_db_name }}"
+        state: import
+        target: "{{ cacti_path }}/cacti.sql"
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+      when: cacti_schema.rowcount[0] == 0
+
+    - name: Seleccionar el poller PHP nativo
+      community.mysql.mysql_query:
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+        login_db: "{{ cacti_db_name }}"
+        query: UPDATE settings SET value = '0' WHERE name = 'poller_type'
+
+    - name: Generar hash de la contraseña administrativa
+      ansible.builtin.command:
+        argv:
+          - php
+          - -r
+          - "echo password_hash($argv[1], PASSWORD_DEFAULT);"
+          - "{{ cacti_admin_password }}"
+      register: cacti_admin_hash
+      changed_when: false
+      no_log: true
+
+    - name: Establecer la contraseña administrativa de Cacti
+      community.mysql.mysql_query:
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+        login_db: "{{ cacti_db_name }}"
+        query: >-
+          UPDATE user_auth SET password = %s, must_change_password = ''
+          WHERE username = %s
+        positional_args:
+          - "{{ cacti_admin_hash.stdout }}"
+          - "{{ cacti_admin_user }}"
+      no_log: true
+
+    - name: Configurar la conexión local de Cacti con MySQL
+      ansible.builtin.template:
+        src: templates/config.php.j2
+        dest: "{{ cacti_path }}/include/config.php"
+        owner: root
+        group: "{{ cacti_web_group }}"
+        mode: "0640"
+      no_log: true
+
+    - name: Etiquetar el log de Cacti como escribible para SELinux
+      community.general.sefcontext:
+        target: '{{ cacti_path }}/log/cacti\.log'
+        setype: httpd_sys_rw_content_t
+        state: present
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+      notify: Restaurar contextos SELinux de Cacti
+
+    - name: Etiquetar directorios escribibles para SELinux
+      community.general.sefcontext:
+        target: "{{ cacti_path }}/{{ item }}(/.*)?"
+        setype: httpd_sys_rw_content_t
+        state: present
+      loop:
+        - cache
+        - log
+        - rra
+        - resource
+        - scripts
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+      notify: Restaurar contextos SELinux de Cacti
+
+    # Se aplica siempre (no solo vía handler): si la regla ya existía, el
+    # handler no se dispara y archivos nuevos como cacti.log quedarían con
+    # contexto de solo lectura.
+    - name: Aplicar contextos SELinux a los directorios escribibles
+      ansible.builtin.command: restorecon -RF {{ cacti_path }}/{{ item }}
+      changed_when: false
+      loop:
+        - cache
+        - log
+        - rra
+        - resource
+        - scripts
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Permitir a PHP conectarse localmente con MySQL
+      ansible.posix.seboolean:
+        name: httpd_can_network_connect_db
+        state: true
+        persistent: true
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Configurar Nginx para publicar Cacti
+      ansible.builtin.template:
+        src: templates/nginx-cacti.conf.j2
+        dest: /etc/nginx/default.d/cacti.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reiniciar Nginx
+
+    - name: Validar la configuración de Nginx
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Configurar el poller PHP cada cinco minutos
+      ansible.builtin.cron:
+        name: Cacti Poller
+        user: "{{ cacti_web_user }}"
+        minute: "*/5"
+        job: "php {{ cacti_path }}/poller.php > /dev/null 2>&1"
+
+    - name: Habilitar el servicio que ejecuta el poller de Cacti
+      ansible.builtin.systemd_service:
+        name: crond
+        enabled: true
+        state: started
+
+    - name: Habilitar e iniciar PHP-FPM
+      ansible.builtin.systemd_service:
+        name: php-fpm
+        enabled: true
+        state: started
+
+    - name: Abrir HTTP para la interfaz de Cacti
+      ansible.posix.firewalld:
+        service: http
+        permanent: true
+        immediate: true
+        state: enabled
+
+    - name: Aplicar handlers pendientes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Mostrar resumen de Cacti
+      ansible.builtin.debug:
+        msg:
+          - "Cacti {{ cacti_version }} quedó instalado."
+          - "URL: http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}/cacti/"
+          - "Usuario web: {{ cacti_admin_user }}"
+          - "MySQL: {{ cacti_db_user }}@localhost; no se permiten hosts remotos."
+          - "Poller: PHP cada cinco minutos; cacti-spine no está instalado."
+
+  handlers:
+    - name: Reiniciar MySQL
+      ansible.builtin.systemd_service:
+        name: mysqld
+        state: restarted
+
+    - name: Reiniciar Nginx
+      ansible.builtin.systemd_service:
+        name: nginx
+        enabled: true
+        state: restarted
+
+    - name: Reiniciar PHP-FPM
+      ansible.builtin.systemd_service:
+        name: php-fpm
+        state: restarted
+
+    - name: Restaurar contextos SELinux de Cacti
+      ansible.builtin.command: "restorecon -RF {{ cacti_path }}"
+      changed_when: true

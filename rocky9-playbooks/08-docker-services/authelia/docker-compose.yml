@@ -1,0 +1,12 @@
+services:
+  authelia:
+    build: .
+    image: infra-authelia:local
+    container_name: authelia
+    restart: unless-stopped
+    ports:
+      - "9091:9091"
+    volumes:
+      - ./config:/config
+    environment:
+      TZ: ${TZ:-UTC}

@@ -1,0 +1,6 @@
+<VirtualHost *:80>
+    ServerName {{ service_hostnames.vaultwarden }}
+    ProxyPreserveHost On
+    ProxyPass / http://127.0.0.1:8222/
+    ProxyPassReverse / http://127.0.0.1:8222/
+</VirtualHost>

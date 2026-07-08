@@ -1,0 +1,516 @@
+---
+- name: Paso 03 | Instalar PowerDNS, Recursor y Poweradmin
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - config.yml
+
+  vars:
+    pdns_db_name: pdnsdb
+    pdns_auth_port: 5300
+    pdns_recursor_port: 5301
+    pdns_api_port: 8081
+    mysql_socket: /var/lib/mysql/mysql.sock
+    pdns_credentials_file: "{{ playbook_dir }}/../credentials/powerdns.yml"
+    poweradmin_version: "4.2.4"
+    poweradmin_release_path: "/var/www/poweradmin-{{ poweradmin_version }}"
+    poweradmin_path: /var/www/poweradmin
+    poweradmin_archive: "/var/cache/poweradmin-{{ poweradmin_version }}.tar.gz"
+    poweradmin_url: >-
+      https://github.com/poweradmin/poweradmin/archive/refs/tags/v{{ poweradmin_version }}.tar.gz
+
+  pre_tasks:
+    # MySQL lo instala el paso 01-pandora; su root tiene la contraseña
+    # guardada en credentials/pandora.yml.
+    - name: Cargar credenciales de Pandora (root de MySQL)
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../credentials/pandora.yml"
+      no_log: true
+
+    - name: Crear directorio local de credenciales
+      ansible.builtin.file:
+        path: "{{ pdns_credentials_file | dirname }}"
+        state: directory
+        mode: "0700"
+      become: false
+
+    - name: Crear credenciales de PowerDNS la primera vez
+      ansible.builtin.copy:
+        dest: "{{ pdns_credentials_file }}"
+        mode: "0600"
+        force: false
+        content: |
+          ---
+          pdns_db_user: usr_pdns
+          pdns_db_password: "{{ lookup('password', '/dev/null length=32 chars=ascii_letters,digits') }}"
+          pdns_api_key: "{{ lookup('password', '/dev/null length=48 chars=ascii_letters,digits') }}"
+          poweradmin_session_key: "{{ lookup('password', '/dev/null length=48 chars=ascii_letters,digits') }}"
+          poweradmin_admin_user: admin
+          poweradmin_admin_password: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+          poweradmin_admin_email: admin@example.com
+      become: false
+      no_log: true
+
+    - name: Cargar credenciales de PowerDNS
+      ansible.builtin.include_vars:
+        file: "{{ pdns_credentials_file }}"
+      no_log: true
+
+    - name: Validar Rocky Linux 9
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Rocky'
+          - ansible_facts.distribution_major_version == '9'
+        fail_msg: Este paso requiere Rocky Linux 9.
+
+    # dnsdist ocupa el 53; el Authoritative y el Recursor deben usar
+    # puertos alternos distintos entre sí para no chocar.
+    - name: Validar que los puertos DNS no chocan entre sí
+      ansible.builtin.assert:
+        that:
+          - pdns_auth_port | int != 53
+          - pdns_recursor_port | int != 53
+          - pdns_auth_port | int != pdns_recursor_port | int
+        fail_msg: >-
+          Los puertos deben ser distintos: dnsdist usa el 53, el
+          Authoritative el {{ pdns_auth_port }} y el Recursor el
+          {{ pdns_recursor_port }}.
+
+  tasks:
+    # dnsdist se detiene primero para liberar el puerto 53 mientras se
+    # reconstruye la cadena completa.
+    - name: Detener servicios antes de reconstruir
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: stopped
+      loop:
+        - dnsdist
+        - pdns-recursor
+        - pdns
+      failed_when: false
+
+    # Reinstalación limpia: en cada ejecución los paquetes DNS se
+    # desinstalan y se vuelven a instalar para partir de binarios y
+    # configuración de fábrica (los compartidos como acl, composer o
+    # php-* no se tocan porque los usan otros pasos).
+    - name: Desinstalar paquetes DNS anteriores
+      ansible.builtin.dnf:
+        name:
+          - dnsdist
+          - pdns
+          - pdns-backend-mysql
+          - pdns-recursor
+        state: absent
+
+    - name: Eliminar configuraciones residuales de PowerDNS y dnsdist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/pdns
+        - /etc/pdns-recursor
+        - /etc/dnsdist
+
+    - name: Instalar PowerDNS, Recursor, dnsdist y dependencias de Poweradmin
+      ansible.builtin.dnf:
+        name:
+          - acl
+          - composer
+          - dnsdist
+          - pdns
+          - pdns-backend-mysql
+          - pdns-recursor
+          - php-curl
+          - php-ldap
+          - php-zip
+          - python3-PyMySQL
+        state: present
+
+    - name: Asegurar que MySQL está activo
+      ansible.builtin.systemd_service:
+        name: mysqld
+        enabled: true
+        state: started
+
+    - name: Validar acceso administrativo a MySQL
+      community.mysql.mysql_query:
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+        login_db: mysql
+        query: SELECT 1 AS connection_ok
+      changed_when: false
+
+    - name: Eliminar usuarios MySQL anteriores de PowerDNS
+      community.mysql.mysql_user:
+        name: "{{ pdns_db_user }}"
+        host: "{{ item }}"
+        state: absent
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+      loop:
+        - localhost
+        - 127.0.0.1
+      no_log: true
+
+    - name: Eliminar pdnsdb y todas sus tablas
+      community.mysql.mysql_db:
+        name: "{{ pdns_db_name }}"
+        state: absent
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+
+    - name: Eliminar archivos anteriores de Poweradmin
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/nginx/default.d/poweradmin.conf
+        - "{{ poweradmin_path }}"
+        - "{{ poweradmin_release_path }}"
+        - "{{ poweradmin_archive }}"
+
+    - name: Crear pdnsdb
+      community.mysql.mysql_db:
+        name: "{{ pdns_db_name }}"
+        encoding: latin1
+        state: present
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+
+    - name: Crear usr_pdns para conexiones locales
+      community.mysql.mysql_user:
+        name: "{{ pdns_db_user }}"
+        host: "{{ item }}"
+        password: "{{ pdns_db_password }}"
+        priv: "{{ pdns_db_name }}.*:ALL"
+        state: present
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+      loop:
+        - localhost
+        - 127.0.0.1
+      no_log: true
+
+    - name: Localizar el esquema MySQL instalado por PowerDNS
+      ansible.builtin.command: rpm -ql pdns-backend-mysql
+      register: pdns_package_files
+      changed_when: false
+
+    - name: Obtener candidatos del esquema MySQL
+      ansible.builtin.set_fact:
+        pdns_schema_candidates: >-
+          {{ pdns_package_files.stdout_lines
+             | select('search', 'schema.mysql.sql$') | list }}
+
+    - name: Confirmar que el paquete contiene el esquema
+      ansible.builtin.assert:
+        that: pdns_schema_candidates | length > 0
+        fail_msg: pdns-backend-mysql no contiene schema.mysql.sql.
+
+    - name: Identificar el esquema inicial que crea la tabla domains
+      ansible.builtin.command:
+        argv: "{{ ['grep', '-l', '-m1', 'CREATE TABLE domains'] + pdns_schema_candidates }}"
+      register: pdns_initial_schema_search
+      changed_when: false
+      failed_when: false
+
+    - name: Confirmar que se encontró el esquema inicial gmysql
+      ansible.builtin.assert:
+        that: pdns_initial_schema_search.stdout_lines | length > 0
+        fail_msg: >-
+          Se encontraron archivos schema.mysql.sql, pero ninguno contiene
+          CREATE TABLE domains. No se utilizará un script de migración sobre
+          una base vacía.
+
+    - name: Importar el esquema oficial gmysql
+      community.mysql.mysql_db:
+        name: "{{ pdns_db_name }}"
+        state: import
+        target: "{{ pdns_initial_schema_search.stdout_lines[0] }}"
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+
+    - name: Configurar PowerDNS Authoritative
+      ansible.builtin.template:
+        src: templates/pdns.conf.j2
+        dest: /etc/pdns/pdns.conf
+        owner: root
+        group: pdns
+        mode: "0640"
+      no_log: true
+
+    - name: Autorizar los puertos alternos DNS en SELinux
+      community.general.seport:
+        ports:
+          - "{{ pdns_auth_port }}"
+          - "{{ pdns_recursor_port }}"
+        proto: "{{ item }}"
+        setype: dns_port_t
+        state: present
+      loop: [tcp, udp]
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Autorizar el puerto de API en SELinux
+      community.general.seport:
+        ports: "{{ pdns_api_port }}"
+        proto: tcp
+        setype: dns_port_t
+        state: present
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Validar configuración de PowerDNS Authoritative
+      ansible.builtin.command: pdns_server --config=check
+      changed_when: false
+
+    - name: Iniciar PowerDNS Authoritative
+      ansible.builtin.systemd_service:
+        name: pdns
+        enabled: true
+        state: restarted
+
+    # Las zonas y sus registros se dan de alta en el paso 09-dns.
+    - name: Configurar PowerDNS Recursor
+      ansible.builtin.template:
+        src: templates/recursor.conf.j2
+        dest: /etc/pdns-recursor/recursor.conf
+        owner: root
+        group: pdns-recursor
+        mode: "0640"
+
+    # Si existe un recursor.yml (paquetes 5.x o restos de versiones
+    # anteriores de este playbook), tendría prioridad sobre recursor.conf.
+    - name: Eliminar recursor.yml para que aplique recursor.conf
+      ansible.builtin.file:
+        path: /etc/pdns-recursor/recursor.yml
+        state: absent
+
+    - name: Validar configuración de PowerDNS Recursor
+      ansible.builtin.command: pdns_recursor --config=check
+      changed_when: false
+
+    - name: Iniciar PowerDNS Recursor
+      ansible.builtin.systemd_service:
+        name: pdns-recursor
+        enabled: true
+        state: restarted
+
+    # dnsdist es el punto de entrada DNS en el puerto 53; balancea hacia el
+    # Recursor, que a su vez reenvía las zonas locales al Authoritative.
+    - name: Configurar dnsdist
+      ansible.builtin.template:
+        src: templates/dnsdist.conf.j2
+        dest: /etc/dnsdist/dnsdist.conf
+        owner: root
+        group: dnsdist
+        mode: "0640"
+
+    - name: Validar configuración de dnsdist
+      ansible.builtin.command: dnsdist --check-config
+      changed_when: false
+
+    # A esta altura el Recursor ya se reinició en su puerto alterno; si el
+    # 53 sigue ocupado, dnsdist no podría arrancar.
+    - name: Verificar que el puerto 53 está libre para dnsdist
+      ansible.builtin.shell: |
+        set -o pipefail
+        busy="$(ss -Hlnptu 'sport = :53' | grep -v '"dnsdist"' || true)"
+        [ -z "$busy" ] && exit 0
+        echo "El puerto 53 está ocupado por otro proceso:"
+        echo "$busy"
+        echo "Si lo ocupa pdns_recursor, su configuración no se aplicó;"
+        echo "revisa /etc/pdns-recursor/recursor.conf."
+        exit 1
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Iniciar dnsdist
+      ansible.builtin.systemd_service:
+        name: dnsdist
+        enabled: true
+        state: restarted
+
+    - name: Verificar que cada servicio DNS escucha en su puerto
+      ansible.builtin.shell: |
+        set -o pipefail
+        ss -Hlnptu 'sport = :{{ item.port }}' | grep -q '"{{ item.proc }}"'
+      args:
+        executable: /bin/bash
+      changed_when: false
+      loop:
+        - { port: 53, proc: dnsdist }
+        - { port: "{{ pdns_recursor_port }}", proc: pdns_recursor }
+        - { port: "{{ pdns_auth_port }}", proc: pdns_server }
+      loop_control:
+        label: "{{ item.proc }}:{{ item.port }}"
+
+    - name: Descargar Poweradmin
+      ansible.builtin.get_url:
+        url: "{{ poweradmin_url }}"
+        dest: "{{ poweradmin_archive }}"
+        mode: "0644"
+
+    - name: Extraer Poweradmin
+      ansible.builtin.unarchive:
+        src: "{{ poweradmin_archive }}"
+        dest: /var/www
+        remote_src: true
+
+    - name: Renombrar la carpeta extraída de Poweradmin
+      ansible.builtin.command:
+        argv:
+          - mv
+          - "{{ poweradmin_release_path }}"
+          - "{{ poweradmin_path }}"
+        creates: "{{ poweradmin_path }}"
+        removes: "{{ poweradmin_release_path }}"
+
+    - name: Instalar dependencias PHP de Poweradmin con Composer
+      ansible.builtin.command:
+        cmd: composer install --no-dev --optimize-autoloader --no-interaction
+        chdir: "{{ poweradmin_path }}"
+      environment:
+        COMPOSER_ALLOW_SUPERUSER: "1"
+
+    - name: Permitir a PHP-FPM recorrer y leer Poweradmin
+      ansible.builtin.file:
+        path: "{{ poweradmin_path }}"
+        owner: root
+        group: nginx
+        mode: "u=rwX,g=rX,o=rX"
+        recurse: true
+
+    - name: Etiquetar los archivos de Poweradmin para el servidor web
+      community.general.sefcontext:
+        target: "{{ poweradmin_path }}(/.*)?"
+        setype: httpd_sys_content_t
+        state: present
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Importar tablas de Poweradmin
+      community.mysql.mysql_db:
+        name: "{{ pdns_db_name }}"
+        state: import
+        target: "{{ poweradmin_path }}/sql/poweradmin-mysql-db-structure.sql"
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+
+    - name: Generar hash del administrador de Poweradmin
+      ansible.builtin.command:
+        argv:
+          - php
+          - -r
+          - "echo password_hash($argv[1], PASSWORD_BCRYPT, ['cost' => 12]);"
+          - "{{ poweradmin_admin_password }}"
+      register: poweradmin_admin_hash
+      changed_when: false
+      no_log: true
+
+    - name: Crear administrador de Poweradmin
+      community.mysql.mysql_query:
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+        login_db: "{{ pdns_db_name }}"
+        query: >-
+          INSERT INTO users (username, password, fullname, email, description,
+          perm_templ, active, use_ldap)
+          VALUES (%s, %s, 'Administrator', %s, 'Creado por Ansible', 1, 1, 0)
+        positional_args:
+          - "{{ poweradmin_admin_user }}"
+          - "{{ poweradmin_admin_hash.stdout }}"
+          - "{{ poweradmin_admin_email }}"
+      no_log: true
+
+    - name: Configurar Poweradmin
+      ansible.builtin.template:
+        src: templates/settings.php.j2
+        dest: "{{ poweradmin_path }}/config/settings.php"
+        owner: root
+        group: nginx
+        mode: "0640"
+      no_log: true
+
+    - name: Preparar directorio escribible de Poweradmin
+      ansible.builtin.file:
+        path: "{{ poweradmin_path }}/data"
+        state: directory
+        owner: nginx
+        group: nginx
+        mode: "0775"
+        recurse: true
+
+    - name: Etiquetar data de Poweradmin como escribible en SELinux
+      community.general.sefcontext:
+        target: "{{ poweradmin_path }}/data(/.*)?"
+        setype: httpd_sys_rw_content_t
+        state: present
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+      register: poweradmin_data_context
+
+    - name: Aplicar contextos SELinux de Poweradmin
+      ansible.builtin.command: "restorecon -RF {{ poweradmin_path }}"
+      changed_when: false
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Eliminar el instalador web de Poweradmin
+      ansible.builtin.file:
+        path: "{{ poweradmin_path }}/install"
+        state: absent
+
+    - name: Validar que PHP-FPM puede leer el front controller
+      ansible.builtin.command: "test -r {{ poweradmin_path }}/index.php"
+      become_user: nginx
+      changed_when: false
+
+    - name: Configurar Nginx para Poweradmin
+      ansible.builtin.template:
+        src: templates/nginx-poweradmin.conf.j2
+        dest: /etc/nginx/default.d/poweradmin.conf
+        mode: "0644"
+
+    - name: Validar Nginx
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Reiniciar Nginx y PHP-FPM
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: restarted
+      loop: [php-fpm, nginx]
+
+    - name: Permitir conexiones de PHP con MySQL y la API
+      ansible.posix.seboolean:
+        name: "{{ item }}"
+        state: true
+        persistent: true
+      loop: [httpd_can_network_connect_db, httpd_can_network_connect]
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Abrir DNS y HTTP en firewalld
+      ansible.posix.firewalld:
+        service: "{{ item }}"
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: [dns, http]
+
+    - name: Mostrar resumen
+      ansible.builtin.debug:
+        msg:
+          - "PowerDNS, Recursor y dnsdist quedaron instalados."
+          - "DNS (dnsdist): {{ ansible_default_ipv4.address }}:53"
+          - "Recursor: 127.0.0.1:{{ pdns_recursor_port }} | Authoritative: 127.0.0.1:{{ pdns_auth_port }}"
+          - "Poweradmin: http://{{ ansible_default_ipv4.address }}/poweradmin/"
+          - "Credenciales: credentials/powerdns.yml"

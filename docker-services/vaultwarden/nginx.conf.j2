@@ -1,0 +1,11 @@
+server {
+    listen 80;
+    server_name {{ service_hostnames.vaultwarden }};
+    location / {
+        proxy_pass http://127.0.0.1:8222;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}

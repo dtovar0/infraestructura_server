@@ -1,0 +1,22 @@
+# {{ ansible_managed }}
+{% for service in enabled_web_services %}
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name {{ service_hostnames[service] }};
+
+    ssl_certificate {{ ssl_certificate_path }};
+    ssl_certificate_key {{ ssl_certificate_key_path }};
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location / {
+        proxy_pass {{ service_backend_urls[service] }};
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+{% endfor %}

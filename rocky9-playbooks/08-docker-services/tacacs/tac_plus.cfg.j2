@@ -1,0 +1,176 @@
+#!/usr/local/sbin/tac_plus
+######################### Start of Config ############################
+## Event mechanism
+
+setenv IO_POLL_MECHANISM = 4
+syslog default = yes
+id = spawnd {
+        listen = { port = 49 }
+#       background = yes
+}
+
+id = tac_plus {
+        log = mylog {
+                destination =  # UDP syslog <-- ip graylog
+                syslog compliance = RFC5424
+                #syslog compliance = RFC3164 # this loosely matches the new syslog standard
+                #syslog ident = 12
+                syslog facility = local6 # sets log facility
+                syslog level = DEBUG # sets log level
+                log separator = "\t"
+        }
+
+        ## AAA logs on local TACACS server
+        ## LOG LOCAL
+        authentication log = /var/log/tac_plus/authentication_%Y%m%d.log
+        authorization log = /var/log/tac_plus/authorization_%Y%m%d.log
+        accounting log = /var/log/tac_plus/accounting_%Y%m%d.log
+        #authentication log = mylog
+        #authorization log = mylog
+        #accounting log = mylog
+
+        #time zone = America/Monterrey
+        time zone = "SCT+06:00:00"
+        date format = "%Y-%m-%d %H:%M:%S"
+
+        ## LOG REMOTO
+        authentication log = mylog
+        authorization log = mylog
+        accounting log = mylog
+        password max-attempts = 3
+        context timeout = 1200
+        single-connection = yes
+
+        ## Mavis Configuration
+        ## Systems & Network Administrator LDAP Backend (Active Directory)
+        mavis module = external {
+                setenv LDAP_SERVER_TYPE = "microsoft"
+                setenv LDAP_HOSTS = "ip servidor"
+                setenv LDAP_BASE = "base_dn"
+                setenv LDAP_SCOPE = sub
+                setenv LDAP_FILTER = "(&(objectClass=user)(objectClass=person)(sAMAccountName=%s)(|(memberOf=group_1)(memberOf=group_2)))"
+                setenv LDAP_USER = "usuario"
+                setenv LDAP_PASSWD = "contraseña"
+
+                setenv UNLIMIT_AD_GROUP_MEMBERSHIP = 1
+                setenv AD_GROUP_PREFIX = ""
+                setenv REQUIRE_TACACS_GROUP_PREFIX = 1
+                exec = /tacacs/lib/mavis/mavis_tacplus_ads.pl
+        }
+
+
+        login backend = mavis
+        user backend = mavis
+        pap backend = mavis
+        skip missing groups = yes
+
+        ## Host Definition
+        host = isp_net {
+                key = "key que se da de alta en cisco AAA"
+                welcome banner = "Bienvenido: %%u\nSe registro el acceso al equipo: %%r desde la IP: %%c el dia %A\n\n"
+                address file = /etc/tac_plus/redes/isp.cidr
+                prompt = "\n# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #\n# # # # # # # # #        W A R N I N G        # # # # # # # # #\n# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #\n\nEste acceso es restringido todo actividad sera monitoreada\n\n"
+        }
+
+        host = mtel_net {
+                key = "key que se da de alta en cisco AAA"
+                welcome banner = "Bienvenido: %%u\nSe registro el acceso al equipo: %%r desde la IP: %%c el dia %A\n\n"
+                address file = /etc/tac_plus/redes/pisos.cidr
+                prompt = "\n# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #\n# # # # # # # # #        W A R N I N G        # # # # # # # # #\n# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #\n\nEste acceso es restringido todo actividad sera monitoreada\n\n"
+        }
+
+        ## ACL Definition
+        acl = full_acl permit {
+                nas = isp_net
+                nas = mtel_net
+        }
+
+        acl = full_acl deny {
+                nas = 0.0.0.0/0
+        }
+
+        acl = isp_acl permit {
+                nas = isp_net
+        }
+
+        acl = isp_acl deny {
+                nas = 0.0.0.0/0
+        }
+
+        acl = mtel_acl permit {
+                nas = mtel_net
+        }
+
+        acl = mtel_acl deny {
+                nas = 0.0.0.0/0
+        }
+
+        ## Group Definiation
+        # Admin group with full permission
+
+        group = FullAdmin {
+                acl = full_acl
+                default service = permit
+                service = shell {
+                        default command = permit
+                        default attribute = permit
+                        set priv-lvl = 15
+                }
+                enable = login
+                message = "Bienvenido: %%u\nSe registro el acceso al equipo: %%r desde la IP: %%c el dia %Y-%m-%d a las %H:%M:%S"
+        }
+
+        group = TACACS_FULL_ADMIN {
+                acl = full_acl
+                default service = permit
+                service = shell {
+                        default command = permit
+                        default attribute = permit
+                        set priv-lvl = 15
+                }
+                enable = login
+                message = "Bienvenido: %%u\nSe registro el acceso al equipo: %%r desde la IP: %%c el  dia %Y-%m-%d a las %H:%M:%S"
+        }
+
+        group = TACACS_AUTH {
+                acl = isp_acl
+                default service = permit
+                service = shell {
+                        default command = permit
+                        default attribute = permit
+                        set priv-lvl = 15
+                }
+                enable = login
+                message = "Bienvenido: %%u\nSe registro el acceso al equipo: %%r desde la IP: %%c el  dia %Y-%m-%d a las %H:%M:%S"
+        }
+
+        group = TACACS_MTEL_NET {
+                message = "[Network Administrator Privileges Mode!!!]"
+                acl = mtel_acl
+                default service = permit
+                service = shell {
+                        default command = permit
+                        default attribute = permit
+                        set priv-lvl = 15
+                }
+                enable = login
+        }
+
+
+
+        ## Usuarios
+        user = usuario_local1 {
+                login = clear "password1"
+                pap = clear "password1"
+                member = FullAdmin
+        }
+
+        user = usuario_local2 {
+                login = clear "password2"
+                pap = clear "password2"
+                member = FullAdmin
+        }
+
+
+
+}

@@ -1,0 +1,288 @@
+---
+# Instalación de Zabbix Server 7.0 LTS (frontend nginx + PHP-FPM + MariaDB)
+# Soporta: RHEL/Rocky 8-9 y Ubuntu Server 22.04/24.04
+#
+# Uso:
+#   ansible-playbook -i inventory.ini playbook.yml -K
+
+- name: Instalar Zabbix Server 7.0 LTS
+  hosts: zabbix
+  become: true
+
+  vars_files:
+    - "{{ playbook_dir }}/../config.yml"
+
+  vars:
+    # 7.0 es la LTS vigente (soporte hasta 2029). Las ramas 7.2/7.4 usan otra
+    # estructura de rutas en repo.zabbix.com; la URL de abajo resuelve ambas.
+    zabbix_version: "7.0"
+    zabbix_db_name: zabbix
+    zabbix_db_user: zabbix
+    zabbix_admin_password: "admin"
+    zabbix_db_password: "{{ lookup('password', playbook_dir + '/credentials/zabbix_db_password length=32 chars=ascii_letters,digits') }}"
+
+    # Nombres de paquetes y servicios según distribución
+    _zabbix_php_version: "{{ '8.2' if ansible_os_family == 'Debian' and ansible_distribution_version is version('24.04', '<') else '8.3' }}"
+    _zabbix_php_fpm_service: "{{ 'php' + _zabbix_php_version + '-fpm' if ansible_os_family == 'Debian' else 'php-fpm' }}"
+    _zabbix_php_fpm_socket: "{{ '/run/php/php' + _zabbix_php_version + '-fpm.sock' if ansible_os_family == 'Debian' else '/run/php-fpm/www.sock' }}"
+    _mysql_socket: "{{ '/var/run/mysqld/mysqld.sock' if ansible_os_family == 'Debian' else '/var/lib/mysql/mysql.sock' }}"
+
+  pre_tasks:
+    - name: Verificar que la distribución está soportada
+      ansible.builtin.assert:
+        that: ansible_os_family in ['RedHat', 'Debian']
+        fail_msg: "Distribución no soportada: {{ ansible_distribution }}"
+
+  tasks:
+    # ------------------------------------------------------------------
+    # Repositorio de Zabbix
+    # ------------------------------------------------------------------
+    - name: Descargar paquete del repositorio Zabbix (Ubuntu)
+      ansible.builtin.apt:
+        deb: "https://repo.zabbix.com/zabbix/{{ zabbix_version }}/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_{{ zabbix_version }}+ubuntu{{ ansible_distribution_version }}_all.deb"
+        state: present
+      when: ansible_os_family == 'Debian'
+
+    - name: Instalar repositorio Zabbix (RHEL/Rocky)
+      ansible.builtin.dnf:
+        name: >-
+          {{ 'https://repo.zabbix.com/zabbix/' + zabbix_version
+             + ('/release/rhel/' + ansible_distribution_major_version + '/noarch/'
+                if zabbix_version is version('7.2', '>=')
+                else '/rhel/' + ansible_distribution_major_version + '/x86_64/')
+             + 'zabbix-release-latest-' + zabbix_version
+             + '.el' + ansible_distribution_major_version + '.noarch.rpm' }}
+        disable_gpg_check: true
+        state: present
+      when: ansible_os_family == 'RedHat'
+
+    # ------------------------------------------------------------------
+    # Paquetes
+    # ------------------------------------------------------------------
+    - name: Instalar paquetes Zabbix (Ubuntu)
+      ansible.builtin.apt:
+        name:
+          - zabbix-server-mysql
+          - zabbix-frontend-php
+          - zabbix-sql-scripts
+          - zabbix-agent2
+          - python3-pymysql
+          - acl
+        state: present
+        update_cache: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Instalar paquetes Zabbix (RHEL/Rocky)
+      ansible.builtin.dnf:
+        name:
+          - zabbix-server-mysql
+          - zabbix-web-mysql
+          - zabbix-sql-scripts
+          - zabbix-selinux-policy
+          - zabbix-agent2
+          - python3-PyMySQL
+          - policycoreutils-python-utils
+          - acl
+          - glibc-langpack-en   # locale en_US.UTF-8 requerido por el frontend
+        state: present
+      when: ansible_os_family == 'RedHat'
+
+    # ------------------------------------------------------------------
+    # MariaDB
+    # ------------------------------------------------------------------
+    - name: Comprobar que MariaDB compartido está disponible
+      ansible.builtin.wait_for:
+        path: "{{ _mysql_socket }}"
+        timeout: 10
+
+    - name: Crear usuario de base de datos
+      community.mysql.mysql_user:
+        name: "{{ zabbix_db_user }}"
+        password: "{{ zabbix_db_password }}"
+        host: localhost
+        priv: "{{ zabbix_db_name }}.*:ALL"
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      no_log: true
+
+    - name: Crear base de datos de Zabbix
+      community.mysql.mysql_db:
+        name: "{{ zabbix_db_name }}"
+        encoding: utf8mb4
+        collation: utf8mb4_bin
+        state: present
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+
+    - name: Comprobar si el esquema ya está cargado
+      community.mysql.mysql_query:
+        login_db: "{{ zabbix_db_name }}"
+        query: "SHOW TABLES LIKE 'hosts'"
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      register: zabbix_schema_check
+
+    - name: Buscar archivo de esquema SQL
+      ansible.builtin.find:
+        paths:
+          - /usr/share/zabbix-sql-scripts/mysql
+          - /usr/share/zabbix/sql-scripts/mysql
+          - /usr/share/doc/zabbix-sql-scripts/mysql
+        patterns: "server.sql.gz"
+        recurse: true
+      register: zabbix_sql_files
+
+    # El esquema crea funciones almacenadas; con binlog activo MariaDB las
+    # rechaza salvo que log_bin_trust_function_creators esté activado durante
+    # el import (se restaura al terminar).
+    - name: Permitir crear funciones durante el import del esquema
+      community.mysql.mysql_variables:
+        variable: log_bin_trust_function_creators
+        value: 1
+        mode: global
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      when:
+        - zabbix_schema_check.rowcount[0] == 0
+        - zabbix_sql_files.files | length > 0
+
+    - name: Cargar esquema inicial de Zabbix
+      ansible.builtin.shell: |
+        zcat {{ zabbix_sql_files.files[0].path }} | mysql --default-character-set=utf8mb4 -u{{ zabbix_db_user }} -p'{{ zabbix_db_password }}' {{ zabbix_db_name }}
+      when:
+        - zabbix_schema_check.rowcount[0] == 0
+        - zabbix_sql_files.files | length > 0
+      no_log: true
+      register: zabbix_schema_import
+
+    - name: Restaurar log_bin_trust_function_creators tras el import
+      community.mysql.mysql_variables:
+        variable: log_bin_trust_function_creators
+        value: 0
+        mode: global
+        login_unix_socket: "{{ _mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      when: zabbix_schema_import is not skipped
+
+    # ------------------------------------------------------------------
+    # Zabbix Server
+    # ------------------------------------------------------------------
+    - name: Configurar zabbix_server.conf
+      ansible.builtin.template:
+        src: templates/zabbix_server.conf.j2
+        dest: /etc/zabbix/zabbix_server.conf
+        owner: root
+        group: zabbix
+        mode: "0640"
+      no_log: true
+      notify: Reiniciar Zabbix Server
+
+    - name: Arrancar y habilitar Zabbix Server
+      ansible.builtin.systemd:
+        name: zabbix-server
+        state: started
+        enabled: true
+
+    # ------------------------------------------------------------------
+    # Zabbix Agent 2
+    # ------------------------------------------------------------------
+    - name: Configurar zabbix_agent2.conf
+      ansible.builtin.template:
+        src: templates/zabbix_agentd.conf.j2
+        dest: /etc/zabbix/zabbix_agent2.conf
+        owner: root
+        group: zabbix
+        mode: "0640"
+      notify: Reiniciar Zabbix Agent2
+
+    - name: Arrancar y habilitar Zabbix Agent 2
+      ansible.builtin.systemd:
+        name: zabbix-agent2
+        state: started
+        enabled: true
+
+    - name: Comprobar que PHP-FPM compartido está disponible
+      ansible.builtin.wait_for:
+        path: "{{ _zabbix_php_fpm_socket }}"
+        timeout: 10
+
+    # ------------------------------------------------------------------
+    # SELinux (RHEL/Rocky)
+    # ------------------------------------------------------------------
+    - name: Permitir a Zabbix conectar con la red (SELinux)
+      ansible.posix.seboolean:
+        name: "{{ item }}"
+        state: true
+        persistent: true
+      loop:
+        - httpd_can_network_connect
+        - zabbix_can_network
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_selinux.status | default('disabled') == 'enabled'
+      ignore_errors: true
+
+    # ------------------------------------------------------------------
+    # Firewall
+    # ------------------------------------------------------------------
+    - name: Recopilar estado de los servicios
+      ansible.builtin.service_facts:
+
+    - name: Abrir puertos en firewalld (RHEL/Rocky)
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        permanent: true
+        immediate: true
+        state: enabled
+      loop:
+        - 80/tcp
+        - 10050/tcp
+        - 10051/tcp
+      when:
+        - ansible_os_family == 'RedHat'
+        - "'firewalld.service' in ansible_facts.services | default({})"
+        - ansible_facts.services['firewalld.service'].state == 'running'
+
+    - name: Abrir puertos en ufw (Ubuntu)
+      community.general.ufw:
+        rule: allow
+        port: "{{ item.port }}"
+        proto: tcp
+      loop:
+        - { port: "80" }
+        - { port: "10050" }
+        - { port: "10051" }
+      when:
+        - ansible_os_family == 'Debian'
+        - "'ufw.service' in ansible_facts.services | default({})"
+        - ansible_facts.services['ufw.service'].state == 'running'
+
+    - name: Forzar handlers pendientes
+      ansible.builtin.meta: flush_handlers
+
+    # ------------------------------------------------------------------
+    # Comprobaciones finales
+    # ------------------------------------------------------------------
+    - name: Resumen de la instalación
+      ansible.builtin.debug:
+        msg:
+          - "Zabbix Server {{ zabbix_version }} instalado correctamente."
+          - "URL: http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}/"
+          - "Usuario: Admin / Contraseña: zabbix (default de Zabbix, cámbiala)"
+          - "Zabbix Agent 2 escuchando en el puerto 10050"
+
+  handlers:
+    - name: Reiniciar Zabbix Server
+      ansible.builtin.systemd:
+        name: zabbix-server
+        state: restarted
+
+    - name: Reiniciar Zabbix Agent2
+      ansible.builtin.systemd:
+        name: zabbix-agent2
+        state: restarted

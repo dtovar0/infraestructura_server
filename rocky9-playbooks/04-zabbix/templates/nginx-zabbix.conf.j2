@@ -1,0 +1,34 @@
+# Archivo administrado por Ansible.
+location = /zabbix {
+    return 301 /zabbix/;
+}
+
+# "^~" evita que los location regex a nivel de servidor (p. ej. el
+# /etc/nginx/default.d/php.conf que instala el paquete php-fpm) capturen
+# las URL de Zabbix con un SCRIPT_FILENAME equivocado.
+location ^~ /zabbix/ {
+    root /usr/share;
+    index index.php;
+    try_files $uri $uri/ /zabbix/index.php?$query_string;
+
+    location ~ ^/zabbix/(api/|conf[^.]|include|locale|vendor) {
+        deny all;
+        return 404;
+    }
+
+    location ~ ^/zabbix/[^/]+\.php(/|$) {
+        try_files $fastcgi_script_name =404;
+        include fastcgi_params;
+        fastcgi_split_path_info ^(.+\.php)(/.+)$;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME /usr/share$fastcgi_script_name;
+        fastcgi_param DOCUMENT_ROOT /usr/share/zabbix;
+        fastcgi_param PATH_INFO $fastcgi_path_info;
+        fastcgi_intercept_errors on;
+        fastcgi_read_timeout 180;
+        fastcgi_buffer_size 128k;
+        fastcgi_buffers 4 256k;
+        fastcgi_busy_buffers_size 256k;
+        fastcgi_pass unix:/run/php-fpm/www.sock;
+    }
+}

@@ -1,0 +1,22 @@
+# {{ ansible_managed }}
+<VirtualHost *:80>
+    ServerName {{ service_hostnames.pandora }}
+    DocumentRoot /var/www/html
+    # La aplicación vive bajo /pandora_console
+    RedirectMatch ^/$ /pandora_console/
+    DirectoryIndex index.php
+    <Directory /var/www/html/pandora_console>
+        Require all granted
+        AllowOverride All
+    </Directory>
+    # No servir la configuración ni ejecutar PHP subido como adjunto
+    <Location "/pandora_console/include/config.php">
+        Require all denied
+    </Location>
+    <LocationMatch "^/pandora_console/attachment/.*\.php$">
+        Require all denied
+    </LocationMatch>
+    <FilesMatch "\.php$">
+        SetHandler "proxy:unix:{{ _php_fpm_socket }}|fcgi://localhost/"
+    </FilesMatch>
+</VirtualHost>

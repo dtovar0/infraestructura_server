@@ -1,0 +1,25 @@
+# Archivo administrado por Ansible. No editar manualmente.
+# Este archivo se incluye dentro del servidor predeterminado de Rocky Linux.
+
+location = /cacti {
+    return 301 /cacti/;
+}
+
+location /cacti/ {
+    alias {{ cacti_path }}/;
+    index index.php;
+    try_files $uri $uri/ /cacti/index.php?$query_string;
+}
+
+# El asistente /install debe permanecer accesible durante la instalación web.
+location ~ ^/cacti/(cli|log|scripts)/ {
+    deny all;
+    return 404;
+}
+
+location ~ ^/cacti/(.+\.php)$ {
+    alias {{ cacti_path }}/$1;
+    include fastcgi_params;
+    fastcgi_param SCRIPT_FILENAME {{ cacti_path }}/$1;
+    fastcgi_pass unix:/run/php-fpm/www.sock;
+}

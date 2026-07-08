@@ -1,0 +1,5 @@
+---
+- import_playbook: ../../../webserver-install/playbook.yml
+  vars: { configure_vhosts: true }
+- import_playbook: ../../validate.yml
+  vars: { validation_target: webserver }

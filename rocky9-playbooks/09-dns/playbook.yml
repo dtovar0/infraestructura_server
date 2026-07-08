@@ -1,0 +1,166 @@
+---
+- name: Paso 09 | Dar de alta el dominio y las URL de los servicios en PowerDNS
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  # El dominio se puede cambiar al invocar:
+  #   sudo ./09-dns/install.sh midominio.local
+  vars:
+    dns_domain: prueba.local
+    dns_target_ip: "{{ ansible_default_ipv4.address }}"
+    pdns_auth_port: 5300
+    pdns_recursor_port: 5301
+
+    # Subdominios de los servicios instalados en los pasos anteriores;
+    # todos apuntan a la IP de este servidor.
+    dns_service_records:
+      - ns1
+      - cacti        # 02: http://cacti.{{ dns_domain }}/cacti/
+      - poweradmin   # 03: http://poweradmin.{{ dns_domain }}/poweradmin/
+      - zabbix       # 04: http://zabbix.{{ dns_domain }}/zabbix/
+      - grafana      # 05: http://grafana.{{ dns_domain }}/grafana/
+      - netbox       # 06: http://netbox.{{ dns_domain }}/netbox/
+      - graylog      # 07: http://graylog.{{ dns_domain }}/graylog/
+      - pandora      # 09: http://pandora.{{ dns_domain }}/pandora_console/
+      - auth         # 08: Authelia    http://auth.{{ dns_domain }}:9091
+      - vault        # 08: Vaultwarden http://vault.{{ dns_domain }}:8222
+      - tacacs       # 08: TACACS+     tacacs.{{ dns_domain }}:49
+      - vpn          # 08: WireGuard   vpn.{{ dns_domain }}:51820/udp
+
+    # Redes autorizadas a consultar el Recursor (igual que en el paso 03).
+    recursor_allow_from:
+      - 127.0.0.0/8
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+
+  pre_tasks:
+    - name: Validar Rocky Linux o RHEL 9
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == 'RedHat'
+          - ansible_facts.distribution_major_version == '9'
+        fail_msg: Este paso requiere Rocky Linux o RHEL 9.
+
+    - name: Comprobar que PowerDNS está instalado (paso 03)
+      ansible.builtin.stat:
+        path: /usr/bin/pdnsutil
+      register: pdnsutil_bin
+      failed_when: not pdnsutil_bin.stat.exists
+
+  tasks:
+    - name: Asegurar que PowerDNS Authoritative está activo
+      ansible.builtin.systemd_service:
+        name: pdns
+        enabled: true
+        state: started
+
+    - name: Listar zonas autoritativas existentes
+      ansible.builtin.command: pdnsutil list-all-zones
+      register: pdns_zone_list
+      changed_when: false
+
+    - name: Crear la zona {{ dns_domain }}
+      ansible.builtin.command:
+        argv: [pdnsutil, create-zone, "{{ dns_domain }}", "ns1.{{ dns_domain }}"]
+      when: >-
+        dns_domain not in
+        (pdns_zone_list.stdout_lines | map('regex_replace', '\.$', '') | list)
+
+    - name: Publicar el registro A del dominio
+      ansible.builtin.command:
+        argv:
+          - pdnsutil
+          - replace-rrset
+          - "{{ dns_domain }}"
+          - "{{ dns_domain }}"
+          - A
+          - "{{ dns_target_ip }}"
+
+    - name: Publicar los registros A de los servicios
+      ansible.builtin.command:
+        argv:
+          - pdnsutil
+          - replace-rrset
+          - "{{ dns_domain }}"
+          - "{{ item }}.{{ dns_domain }}"
+          - A
+          - "{{ dns_target_ip }}"
+      loop: "{{ dns_service_records }}"
+
+    # El Recursor solo resuelve las zonas locales que reenvía al
+    # Authoritative, así que se regenera su configuración con TODAS las
+    # zonas existentes (las del paso 03 más las de este paso).
+    - name: Listar zonas autoritativas tras el alta
+      ansible.builtin.command: pdnsutil list-all-zones
+      register: pdns_zone_list_final
+      changed_when: false
+
+    - name: Configurar el reenvío de zonas locales en el Recursor
+      ansible.builtin.template:
+        src: templates/recursor.conf.j2
+        dest: /etc/pdns-recursor/recursor.conf
+        owner: root
+        group: pdns-recursor
+        mode: "0640"
+      vars:
+        pdns_forward_zones: >-
+          {{ pdns_zone_list_final.stdout_lines
+             | map('regex_replace', '\.$', '') | select | list | sort }}
+      register: recursor_config
+
+    # Si existe un recursor.yml (paquetes 5.x), tendría prioridad
+    # sobre recursor.conf.
+    - name: Eliminar recursor.yml para que aplique recursor.conf
+      ansible.builtin.file:
+        path: /etc/pdns-recursor/recursor.yml
+        state: absent
+
+    - name: Validar configuración de PowerDNS Recursor
+      ansible.builtin.command: pdns_recursor --config=check
+      changed_when: false
+
+    - name: Reiniciar el Recursor si cambió su configuración
+      ansible.builtin.systemd_service:
+        name: pdns-recursor
+        enabled: true
+        state: restarted
+      when: recursor_config is changed
+
+    - name: Asegurar que el Recursor está activo
+      ansible.builtin.systemd_service:
+        name: pdns-recursor
+        state: started
+
+    - name: Verificar la resolución de todos los registros
+      ansible.builtin.command:
+        argv: [dig, +short, "@127.0.0.1", "{{ item }}", A]
+      register: dns_check
+      changed_when: false
+      failed_when: dns_target_ip not in dns_check.stdout_lines
+      loop: "{{ [dns_domain] + dns_service_records | map('regex_replace', '$', '.' + dns_domain) | list }}"
+
+    - name: Mostrar resumen
+      ansible.builtin.debug:
+        msg:
+          - "Zona {{ dns_domain }} publicada; todos los registros apuntan a {{ dns_target_ip }}."
+          - "Usa {{ dns_target_ip }} como servidor DNS en los clientes."
+          - "Cacti:       http://cacti.{{ dns_domain }}/cacti/"
+          - "Poweradmin:  http://poweradmin.{{ dns_domain }}/poweradmin/"
+          - "Zabbix:      http://zabbix.{{ dns_domain }}/zabbix/"
+          - "Grafana:     http://grafana.{{ dns_domain }}/grafana/"
+          - "NetBox:      http://netbox.{{ dns_domain }}/netbox/"
+          - "Graylog:     http://graylog.{{ dns_domain }}/graylog/"
+          - "Pandora:     http://pandora.{{ dns_domain }}/pandora_console/"
+          - "Authelia:    http://auth.{{ dns_domain }}:9091"
+          - "Vaultwarden: http://vault.{{ dns_domain }}:8222"
+          - "TACACS+:     tacacs.{{ dns_domain }}:49"
+          - "WireGuard:   vpn.{{ dns_domain }}:51820/udp"
+
+    - name: Remover el paquete httpd (Apache) por limpieza
+      ansible.builtin.dnf:
+        name: httpd
+        state: absent
+

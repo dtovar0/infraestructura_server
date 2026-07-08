@@ -1,0 +1,56 @@
+# {{ ansible_managed }}
+# Configuración de NetBox generada por Ansible
+
+ALLOWED_HOSTS = {{ netbox_allowed_hosts | to_json }}
+
+# NetBox se publica detrás de Nginx bajo /netbox/.
+BASE_PATH = 'netbox/'
+
+DATABASE = {
+    'NAME': '{{ netbox_db_name }}',
+    'USER': '{{ netbox_db_user }}',
+    'PASSWORD': '{{ netbox_db_password }}',
+    'HOST': 'localhost',
+    'PORT': '',
+    'CONN_MAX_AGE': 300,
+}
+
+REDIS = {
+    'tasks': {
+        'HOST': 'localhost',
+        'PORT': 6379,
+        'PASSWORD': '',
+        'DATABASE': 0,
+        'SSL': False,
+    },
+    'caching': {
+        'HOST': 'localhost',
+        'PORT': 6379,
+        'PASSWORD': '',
+        'DATABASE': 1,
+        'SSL': False,
+    },
+}
+
+SECRET_KEY = '{{ netbox_secret_key }}'
+
+# Peppers para los tokens API v2 (NetBox >= 4.4). Diccionario de enteros a
+# cadenas de al menos 50 caracteres; el ID permite rotarlos sin invalidar
+# los tokens existentes.
+API_TOKEN_PEPPERS = {
+    1: '{{ netbox_token_pepper }}',
+}
+
+# Si accedes por un nombre DNS y el login da error CSRF, añade el origen aquí:
+# CSRF_TRUSTED_ORIGINS = ['http://netbox.midominio.local']
+
+### AUTHELIA #
+REMOTE_AUTH_ENABLED = True
+REMOTE_AUTH_BACKEND = 'social_core.backends.open_id_connect.OpenIdConnectAuth'
+
+SOCIAL_AUTH_OIDC_OIDC_ENDPOINT = 'https://authelia.vivaro.com'
+SOCIAL_AUTH_OIDC_KEY = 'netbox'
+SOCIAL_AUTH_OIDC_SECRET = 'SECRET'
+SOCIAL_AUTH_REDIRECT_IS_HTTPS = True
+
+LOGOUT_REDIRECT_URL = 'https://authelia.vivaro.com/logout'

@@ -1,0 +1,33 @@
+---
+- name: Instalar dependencia compartida MariaDB
+  hosts: all
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Instalar MariaDB en Debian/Ubuntu
+      ansible.builtin.apt:
+        name: [mariadb-server, mariadb-client, python3-pymysql]
+        state: present
+        update_cache: true
+      when: ansible_os_family == 'Debian'
+    - name: Instalar MariaDB en RHEL/Rocky
+      ansible.builtin.dnf:
+        name: [mariadb-server, mariadb, python3-PyMySQL]
+        state: present
+      when: ansible_os_family == 'RedHat'
+    - name: Iniciar y habilitar MariaDB compartido
+      ansible.builtin.systemd:
+        name: mariadb
+        state: started
+        enabled: true
+    - name: Esperar el socket de MariaDB
+      ansible.builtin.wait_for:
+        path: "{{ '/var/run/mysqld/mysqld.sock' if ansible_os_family == 'Debian' else '/var/lib/mysql/mysql.sock' }}"
+        timeout: 30
+    - name: Validar consulta real a MariaDB
+      community.mysql.mysql_query:
+        query: SELECT VERSION() AS version
+        login_unix_socket: "{{ '/var/run/mysqld/mysqld.sock' if ansible_os_family == 'Debian' else '/var/lib/mysql/mysql.sock' }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+

@@ -1,0 +1,22 @@
+---
+# Paso de mantenimiento: re-aplica configuraciones sobre un servidor ya
+# instalado, sin reinstalar los servicios.
+
+- name: Paso 10 | Actualizar configuraciones
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Validar Rocky Linux o RHEL 9
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == 'RedHat'
+          - ansible_facts.distribution_major_version == '9'
+        fail_msg: Este paso requiere Rocky Linux o RHEL 9.
+
+  tasks:
+    - name: Pendiente de definir
+      ansible.builtin.debug:
+        msg: Este paso todavía no tiene configuraciones que aplicar.

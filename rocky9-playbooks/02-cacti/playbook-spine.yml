@@ -1,0 +1,178 @@
+---
+- name: Cacti | Descargar, compilar e instalar Spine
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    cacti_version: "1.2.31"
+    cacti_db_name: cactidb
+    cacti_path: /var/www/cacti
+    cacti_credentials_file: "{{ playbook_dir }}/../credentials/cacti.yml"
+    spine_version: "1.2.31"
+    spine_repository: https://github.com/Cacti/spine.git
+    spine_git_version: "release/{{ spine_version }}"
+    spine_source_path: "/usr/local/src/cacti-spine-{{ spine_version }}"
+    spine_install_path: /usr/local/spine
+    spine_binary: "{{ spine_install_path }}/bin/spine"
+    spine_config: "{{ spine_install_path }}/etc/spine.conf"
+
+  pre_tasks:
+    - name: Validar Rocky Linux 9
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Rocky'
+          - ansible_facts.distribution_major_version == '9'
+        fail_msg: Este playbook requiere Rocky Linux 9.x.
+
+    - name: Comprobar el archivo de credenciales de Cacti
+      ansible.builtin.stat:
+        path: "{{ cacti_credentials_file }}"
+      register: cacti_credentials_status
+      become: false
+
+    - name: Exigir una instalación previa de Cacti
+      ansible.builtin.assert:
+        that:
+          - cacti_credentials_status.stat.exists
+        fail_msg: >-
+          No existe {{ cacti_credentials_file }}. Ejecuta primero
+          ./02-cacti/install.sh para instalar Cacti.
+
+    - name: Cargar las credenciales de Cacti
+      ansible.builtin.include_vars:
+        file: "{{ cacti_credentials_file }}"
+      no_log: true
+
+    # MySQL lo instala el paso 01-pandora; su root tiene la contraseña
+    # guardada en credentials/pandora.yml.
+    - name: Cargar credenciales de Pandora (root de MySQL)
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../credentials/pandora.yml"
+      no_log: true
+
+  tasks:
+    - name: Instalar herramientas para compilar Spine
+      ansible.builtin.dnf:
+        name:
+          - autoconf
+          - automake
+          - dos2unix
+          - gcc
+          - git
+          - help2man
+          - libtool
+          - libtool-ltdl-devel
+          - make
+          - mysql-devel
+          - net-snmp-devel
+          - openssl-devel
+        state: present
+
+    - name: Comprobar que cactidb está disponible
+      community.mysql.mysql_query:
+        login_unix_socket: /var/lib/mysql/mysql.sock
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+        login_db: "{{ cacti_db_name }}"
+        query: SELECT 1 AS connection_ok
+      register: spine_database_test
+      changed_when: false
+
+    - name: Confirmar acceso a cactidb
+      ansible.builtin.assert:
+        that:
+          - spine_database_test.query_result[0][0].connection_ok | int == 1
+        fail_msg: No fue posible consultar cactidb; instala Cacti primero.
+
+    - name: Eliminar una compilación anterior de Spine
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ spine_source_path }}"
+        - "{{ spine_install_path }}"
+
+    - name: Crear el directorio para código fuente
+      ansible.builtin.file:
+        path: "{{ spine_source_path | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Descargar Spine desde el repositorio oficial
+      ansible.builtin.git:
+        repo: "{{ spine_repository }}"
+        dest: "{{ spine_source_path }}"
+        version: "{{ spine_git_version }}"
+        depth: 1
+        single_branch: true
+
+    - name: Preparar el código fuente de Spine
+      ansible.builtin.command: ./bootstrap
+      args:
+        chdir: "{{ spine_source_path }}"
+
+    - name: Configurar la compilación de Spine
+      ansible.builtin.command: "./configure --prefix={{ spine_install_path }}"
+      args:
+        chdir: "{{ spine_source_path }}"
+
+    - name: Compilar Spine
+      community.general.make:
+        chdir: "{{ spine_source_path }}"
+        jobs: "{{ ansible_processor_vcpus | default(2) }}"
+
+    - name: Instalar Spine compilado
+      community.general.make:
+        chdir: "{{ spine_source_path }}"
+        target: install
+
+    - name: Configurar propietario y SUID del binario Spine
+      ansible.builtin.file:
+        path: "{{ spine_binary }}"
+        owner: root
+        group: root
+        mode: "4755"
+
+    - name: Configurar la conexión de Spine con Cacti
+      ansible.builtin.template:
+        src: templates/spine.conf.j2
+        dest: "{{ spine_config }}"
+        owner: root
+        group: nginx
+        mode: "0640"
+      no_log: true
+
+    - name: Comprobar librerías enlazadas del binario
+      ansible.builtin.command: "ldd {{ spine_binary }}"
+      register: spine_ldd
+      changed_when: false
+      failed_when:
+        - spine_ldd.rc != 0 or 'not found' in spine_ldd.stdout
+
+    - name: Probar Spine contra la instalación de Cacti
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "120"
+          - "{{ spine_binary }}"
+          - -C
+          - "{{ spine_config }}"
+          - -R
+          - -V
+          - "3"
+          - -S
+      become_user: nginx
+      register: spine_test
+      changed_when: false
+
+    - name: Mostrar resultado de la instalación
+      ansible.builtin.debug:
+        msg:
+          - "Spine {{ spine_version }} fue compilado e instalado correctamente."
+          - "Binario: {{ spine_binary }}"
+          - "Configuración: {{ spine_config }}"
+          - "Actívalo en Cacti: Configuration > Settings > Poller > Poller Type."

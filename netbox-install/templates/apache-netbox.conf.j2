@@ -1,0 +1,13 @@
+# {{ ansible_managed }}
+<VirtualHost *:80>
+    ServerName {{ service_hostnames.netbox }}
+    ProxyPreserveHost On
+    ProxyPass /static/ !
+    Alias /static/ /opt/netbox/netbox/static/
+    <Directory /opt/netbox/netbox/static/>
+        Require all granted
+    </Directory>
+    ProxyPass / http://127.0.0.1:8001/
+    ProxyPassReverse / http://127.0.0.1:8001/
+    RequestHeader set X-Forwarded-Proto "http"
+</VirtualHost>

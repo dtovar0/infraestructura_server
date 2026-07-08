@@ -1,0 +1,149 @@
+---
+- name: Limpieza aislada antes de reinstalar la etapa
+  hosts: all
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../config.yml
+  vars:
+    stage_services:
+      netbox: [netbox, netbox-rq]
+      powerdns: [pdns, pdns-recursor]
+      graylog: [graylog-server, opensearch, mongod]
+      grafana: [grafana-server]
+      zabbix: [zabbix-server, zabbix-agent2]
+      pandora: [pandora_server, pandora_agent_daemon]
+      cacti: []
+      webserver: [nginx, apache2, httpd]
+    stage_paths:
+      netbox: [/opt/netbox, /etc/systemd/system/netbox.service, /etc/systemd/system/netbox-rq.service]
+      powerdns: [/etc/pdns.conf, /etc/pdns, /etc/powerdns, /var/www/poweradmin]
+      graylog: [/etc/graylog, /var/lib/graylog-server, /etc/opensearch, /var/lib/opensearch, /var/lib/mongodb]
+      grafana: [/etc/grafana, /var/lib/grafana, /var/log/grafana]
+      zabbix: [/etc/zabbix, /var/log/zabbix, /usr/share/zabbix]
+      pandora: [/etc/pandora, /var/lib/pandora, /var/log/pandora, /var/www/pandora_console, /var/www/html/pandora_console, /usr/local/src/pandora-open, /usr/bin/pandora_server, /usr/bin/pandora_agent]
+      cacti: [/var/www/cacti, "/var/www/cacti-{{ cacti_version | default('1.2.31') }}"]
+      webserver: [/etc/nginx, /etc/apache2, /etc/httpd, /etc/ssl/infraestructura]
+    stage_packages_debian:
+      powerdns: [pdns-server, pdns-recursor]
+      graylog: [graylog-server, opensearch, mongodb-org]
+      grafana: [grafana, grafana-enterprise]
+      zabbix: [zabbix-server-mysql, zabbix-frontend-php, zabbix-sql-scripts, zabbix-agent2]
+      webserver: [nginx, nginx-common, apache2]
+    stage_packages_redhat:
+      powerdns: [pdns, pdns-recursor]
+      graylog: [graylog-server, opensearch, mongodb-org]
+      grafana: [grafana, grafana-enterprise]
+      zabbix: [zabbix-server-mysql, zabbix-web-mysql, zabbix-sql-scripts, zabbix-agent2]
+      webserver: [nginx, httpd]
+
+  tasks:
+    - name: Detener únicamente servicios de esta etapa
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      loop: "{{ stage_services[reinstall_target] | default([]) }}"
+      failed_when: false
+
+    - name: Recopilar paquetes instalados
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Desinstalar paquetes propios de esta etapa en Debian/Ubuntu
+      ansible.builtin.apt:
+        name: "{{ _installed_stage_packages }}"
+        state: absent
+        purge: true
+      vars:
+        _installed_stage_packages: "{{ stage_packages_debian[reinstall_target] | select('in', ansible_facts.packages) | list }}"
+      when:
+        - ansible_os_family == 'Debian'
+        - reinstall_target in stage_packages_debian
+        - _installed_stage_packages | length > 0
+
+    - name: Desinstalar paquetes propios de esta etapa en RHEL/Rocky
+      ansible.builtin.dnf:
+        name: "{{ _installed_stage_packages }}"
+        state: absent
+      vars:
+        _installed_stage_packages: "{{ stage_packages_redhat[reinstall_target] | select('in', ansible_facts.packages) | list }}"
+      when:
+        - ansible_os_family == 'RedHat'
+        - reinstall_target in stage_packages_redhat
+        - _installed_stage_packages | length > 0
+
+    - name: Borrar únicamente archivos de esta etapa
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ stage_paths[reinstall_target] | default([]) }}"
+
+    - name: Detectar PostgreSQL para NetBox
+      ansible.builtin.command: which psql
+      register: step_psql
+      changed_when: false
+      failed_when: false
+      when: reinstall_target == 'netbox'
+
+    - name: Borrar base y usuario PostgreSQL de NetBox
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        db: postgres
+        query:
+          - "DROP DATABASE IF EXISTS {{ netbox_db_name | default('netbox') }} WITH (FORCE)"
+          - "DROP ROLE IF EXISTS {{ netbox_db_user | default('netbox') }}"
+      when:
+        - reinstall_target == 'netbox'
+        - step_psql.rc == 0
+
+    - name: Detectar MariaDB para servicios que la utilizan
+      ansible.builtin.command: which mysql
+      register: step_mysql
+      changed_when: false
+      failed_when: false
+      when: reinstall_target in ['powerdns', 'zabbix', 'pandora', 'cacti']
+
+    - name: Borrar solamente la base MariaDB de esta etapa
+      community.mysql.mysql_db:
+        name: "{{ {'powerdns': 'powerdns', 'zabbix': 'zabbix', 'pandora': 'pandora', 'cacti': 'cacti'}[reinstall_target] }}"
+        state: absent
+        login_unix_socket: "{{ '/var/run/mysqld/mysqld.sock' if ansible_os_family == 'Debian' else '/var/lib/mysql/mysql.sock' }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      when:
+        - reinstall_target in ['powerdns', 'zabbix', 'pandora', 'cacti']
+        - step_mysql.rc == 0
+
+    - name: Borrar solamente el usuario MariaDB de esta etapa
+      community.mysql.mysql_user:
+        name: "{{ {'powerdns': 'powerdns', 'zabbix': 'zabbix', 'pandora': 'pandora', 'cacti': 'cacti'}[reinstall_target] }}"
+        host: localhost
+        state: absent
+        login_unix_socket: "{{ '/var/run/mysqld/mysqld.sock' if ansible_os_family == 'Debian' else '/var/lib/mysql/mysql.sock' }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      when:
+        - reinstall_target in ['powerdns', 'zabbix', 'pandora', 'cacti']
+        - step_mysql.rc == 0
+
+    - name: Eliminar contenedores y volúmenes únicamente de Docker Services
+      community.docker.docker_compose_v2:
+        project_src: "{{ docker_root | default('/opt/docker') }}/{{ item }}"
+        state: absent
+        remove_volumes: true
+        remove_orphans: true
+      loop: "{{ docker_services | default(['authelia', 'tacacs', 'vaultwarden']) }}"
+      failed_when: false
+      when: reinstall_target == 'docker-services'
+
+    - name: Borrar datos únicamente de Docker Services
+      ansible.builtin.file:
+        path: "{{ docker_root | default('/opt/docker') }}/{{ item }}"
+        state: absent
+      loop: "{{ docker_services | default(['authelia', 'tacacs', 'vaultwarden']) }}"
+      when: reinstall_target == 'docker-services'
+
+    - name: Recargar systemd después de la limpieza
+      ansible.builtin.systemd:
+        daemon_reload: true

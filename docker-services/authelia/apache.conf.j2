@@ -1,0 +1,6 @@
+<VirtualHost *:80>
+    ServerName {{ service_hostnames.authelia }}
+    ProxyPreserveHost On
+    ProxyPass / http://127.0.0.1:9091/
+    ProxyPassReverse / http://127.0.0.1:9091/
+</VirtualHost>

@@ -1,0 +1,334 @@
+---
+- name: Paso 04 | Instalar Zabbix 7.0 LTS
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    zabbix_version: "7.0"
+    zabbix_db_name: zabbixdb
+    mysql_socket: /var/lib/mysql/mysql.sock
+    zabbix_credentials_file: "{{ playbook_dir }}/../credentials/zabbix.yml"
+    zabbix_repo_rpm: >-
+      https://repo.zabbix.com/zabbix/7.0/rocky/9/x86_64/zabbix-release-latest-7.0.el9.noarch.rpm
+
+  pre_tasks:
+    # MySQL lo instala el paso 01-pandora; su root tiene la contraseña
+    # guardada en credentials/pandora.yml.
+    - name: Cargar credenciales de Pandora (root de MySQL)
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../credentials/pandora.yml"
+      no_log: true
+
+    - name: Crear directorio local de credenciales
+      ansible.builtin.file:
+        path: "{{ zabbix_credentials_file | dirname }}"
+        state: directory
+        mode: "0700"
+      become: false
+
+    - name: Crear credenciales de Zabbix la primera vez
+      ansible.builtin.copy:
+        dest: "{{ zabbix_credentials_file }}"
+        mode: "0600"
+        force: false
+        content: |
+          ---
+          zabbix_db_user: usr_zabbix
+          zabbix_db_password: "{{ lookup('password', '/dev/null length=32 chars=ascii_letters,digits') }}"
+          zabbix_admin_user: Admin
+          zabbix_admin_password: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+      become: false
+      no_log: true
+
+    - name: Cargar credenciales de Zabbix
+      ansible.builtin.include_vars:
+        file: "{{ zabbix_credentials_file }}"
+      no_log: true
+
+    - name: Validar Rocky Linux 9
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Rocky'
+          - ansible_facts.distribution_major_version == '9'
+        fail_msg: Este paso requiere Rocky Linux 9.
+
+  tasks:
+    - name: Evitar paquetes Zabbix procedentes de EPEL
+      community.general.ini_file:
+        path: /etc/yum.repos.d/epel.repo
+        section: epel
+        option: excludepkgs
+        value: zabbix*
+        no_extra_spaces: true
+
+    - name: Detener servicios de Zabbix antes de reconstruir
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: stopped
+      loop:
+        - zabbix-server
+        - zabbix-agent2
+      failed_when: false
+
+    # Reinstalación limpia: los paquetes de Zabbix se desinstalan y se
+    # vuelven a instalar partiendo de configuración de fábrica.
+    - name: Desinstalar paquetes Zabbix anteriores
+      ansible.builtin.dnf:
+        name:
+          - zabbix-agent2
+          - zabbix-selinux-policy
+          - zabbix-server-mysql
+          - zabbix-sql-scripts
+          - zabbix-web-mysql
+        state: absent
+
+    - name: Eliminar configuraciones residuales de Zabbix
+      ansible.builtin.file:
+        path: /etc/zabbix
+        state: absent
+
+    - name: Instalar el repositorio oficial de Zabbix para Rocky 9
+      ansible.builtin.dnf:
+        name: "{{ zabbix_repo_rpm }}"
+        state: present
+        disable_gpg_check: true
+
+    - name: Instalar Zabbix Server, frontend y Agent 2
+      ansible.builtin.dnf:
+        name:
+          - fping
+          - glibc-langpack-en
+          - python3-PyMySQL
+          - zabbix-agent2
+          - zabbix-selinux-policy
+          - zabbix-server-mysql
+          - zabbix-sql-scripts
+          - zabbix-web-mysql
+        state: present
+        disablerepo: epel
+
+    - name: Asegurar que MySQL está activo
+      ansible.builtin.systemd_service:
+        name: mysqld
+        enabled: true
+        state: started
+
+    - name: Validar acceso administrativo a MySQL
+      community.mysql.mysql_query:
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+        login_db: mysql
+        query: SELECT 1 AS connection_ok
+      changed_when: false
+
+    - name: Eliminar usuario anterior de Zabbix
+      community.mysql.mysql_user:
+        name: "{{ zabbix_db_user }}"
+        host: localhost
+        state: absent
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+      no_log: true
+
+    - name: Eliminar zabbixdb y todas sus tablas
+      community.mysql.mysql_db:
+        name: "{{ zabbix_db_name }}"
+        state: absent
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+
+    - name: Crear zabbixdb
+      community.mysql.mysql_db:
+        name: "{{ zabbix_db_name }}"
+        encoding: utf8mb4
+        collation: utf8mb4_bin
+        state: present
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+
+    - name: Crear usr_zabbix limitado a localhost
+      community.mysql.mysql_user:
+        name: "{{ zabbix_db_user }}"
+        host: localhost
+        password: "{{ zabbix_db_password }}"
+        priv: "{{ zabbix_db_name }}.*:ALL"
+        state: present
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+      no_log: true
+
+    - name: Consultar los archivos instalados por zabbix-sql-scripts
+      ansible.builtin.command: rpm -ql zabbix-sql-scripts
+      register: zabbix_sql_package_files
+      changed_when: false
+
+    - name: Localizar el esquema inicial de Zabbix
+      ansible.builtin.set_fact:
+        zabbix_schema_files: >-
+          {{ zabbix_sql_package_files.stdout_lines
+             | select('search', '/mysql/server.sql.gz$') | list }}
+
+    - name: Confirmar que existe server.sql.gz
+      ansible.builtin.assert:
+        that: zabbix_schema_files | length > 0
+        fail_msg: El paquete zabbix-sql-scripts no contiene server.sql.gz.
+
+    - name: Permitir funciones almacenadas durante la importación
+      community.mysql.mysql_variables:
+        variable: log_bin_trust_function_creators
+        value: 1
+        mode: global
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+
+    - name: Importar el esquema oficial de Zabbix
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail && gzip -dc {{ zabbix_schema_files[0] | quote }} |
+          mysql --protocol=socket --socket={{ mysql_socket }}
+          --default-character-set=utf8mb4 -u {{ zabbix_db_user }} {{ zabbix_db_name }}
+        executable: /bin/bash
+      environment:
+        MYSQL_PWD: "{{ zabbix_db_password }}"
+      no_log: true
+
+    - name: Restaurar protección para funciones almacenadas
+      community.mysql.mysql_variables:
+        variable: log_bin_trust_function_creators
+        value: 0
+        mode: global
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+
+    - name: Generar hash del administrador de Zabbix
+      ansible.builtin.command:
+        argv:
+          - php
+          - -r
+          - "echo password_hash($argv[1], PASSWORD_BCRYPT);"
+          - "{{ zabbix_admin_password }}"
+      register: zabbix_admin_hash
+      changed_when: false
+      no_log: true
+
+    - name: Establecer contraseña del administrador de Zabbix
+      community.mysql.mysql_query:
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ pandora_db_root_password }}"
+        login_db: "{{ zabbix_db_name }}"
+        query: UPDATE users SET passwd = %s WHERE username = %s
+        positional_args:
+          - "{{ zabbix_admin_hash.stdout }}"
+          - "{{ zabbix_admin_user }}"
+      no_log: true
+
+    - name: Configurar Zabbix Server
+      ansible.builtin.template:
+        src: templates/zabbix_server.conf.j2
+        dest: /etc/zabbix/zabbix_server.conf
+        owner: root
+        group: zabbix
+        mode: "0640"
+      no_log: true
+
+    - name: Configurar Zabbix Agent 2
+      ansible.builtin.template:
+        src: templates/zabbix_agent2.conf.j2
+        dest: /etc/zabbix/zabbix_agent2.conf
+        owner: root
+        group: zabbix
+        mode: "0640"
+
+    - name: Configurar frontend de Zabbix sin asistente web
+      ansible.builtin.template:
+        src: templates/zabbix.conf.php.j2
+        dest: /etc/zabbix/web/zabbix.conf.php
+        owner: root
+        group: nginx
+        mode: "0640"
+      no_log: true
+
+    - name: Configurar límites PHP requeridos por Zabbix
+      ansible.builtin.copy:
+        dest: /etc/php.d/99-zabbix.ini
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          ; Archivo administrado por Ansible.
+          memory_limit = 512M
+          post_max_size = 16M
+          upload_max_filesize = 8M
+          max_execution_time = 300
+          max_input_time = 300
+          date.timezone = America/Monterrey
+
+    - name: Configurar Nginx para publicar Zabbix
+      ansible.builtin.template:
+        src: templates/nginx-zabbix.conf.j2
+        dest: /etc/nginx/default.d/zabbix.conf
+        mode: "0644"
+
+    - name: Validar que PHP-FPM puede leer index.php de Zabbix
+      ansible.builtin.command: test -r /usr/share/zabbix/index.php
+      become_user: nginx
+      changed_when: false
+
+    - name: Validar configuración de Nginx
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Permitir conexiones de Zabbix mediante SELinux
+      ansible.posix.seboolean:
+        name: "{{ item }}"
+        state: true
+        persistent: true
+      loop:
+        - httpd_can_network_connect_db
+        - zabbix_can_network
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Iniciar servicios de Zabbix y web
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: restarted
+      loop:
+        - zabbix-server
+        - zabbix-agent2
+        - php-fpm
+        - nginx
+
+    - name: Abrir puertos de Zabbix en firewalld
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        permanent: true
+        immediate: true
+        state: enabled
+      loop:
+        - 10050/tcp
+        - 10051/tcp
+
+    - name: Abrir HTTP para el frontend de Zabbix
+      ansible.posix.firewalld:
+        service: http
+        permanent: true
+        immediate: true
+        state: enabled
+
+    - name: Mostrar resumen
+      ansible.builtin.debug:
+        msg:
+          - "Zabbix {{ zabbix_version }} LTS quedó instalado."
+          - "URL: http://{{ ansible_default_ipv4.address }}/zabbix/"
+          - "Credenciales: credentials/zabbix.yml"

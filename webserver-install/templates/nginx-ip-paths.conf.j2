@@ -1,0 +1,29 @@
+# {{ ansible_managed }}
+# Acceso directo sin DNS: http://<ip>/cacti/
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+
+    location = / {
+        return 302 /cacti/;
+    }
+
+    location /cacti {
+        alias /var/www/cacti;
+        index index.php index.html;
+        try_files $uri $uri/ /cacti/index.php?$query_string;
+
+        location ~ \.php$ {
+            fastcgi_pass unix:{{ _php_fpm_socket }};
+            fastcgi_index index.php;
+            fastcgi_param SCRIPT_FILENAME $request_filename;
+            include fastcgi_params;
+        }
+    }
+
+    location ~ /cacti/(install|cli|log|resource|scripts)/ {
+        deny all;
+        return 404;
+    }
+}

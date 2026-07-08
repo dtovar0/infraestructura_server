@@ -1,0 +1,12 @@
+<?php
+/* {{ ansible_managed }} */
+$config["dbtype"] = "mysql";
+$config["dbname"]="{{ pandora_db_name }}";
+$config["dbuser"]="{{ pandora_db_user }}";
+$config["dbpass"]="{{ pandora_db_password }}";
+$config["dbhost"]="127.0.0.1";
+$config["homedir"]="{{ pandora_console_dir }}";
+$config["homeurl"]="/pandora_console";
+error_reporting(0);
+$ownDir = dirname(__FILE__) . '/';
+include ($ownDir . "config_process.php");

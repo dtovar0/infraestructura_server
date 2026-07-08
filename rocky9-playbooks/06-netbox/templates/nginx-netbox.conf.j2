@@ -1,0 +1,19 @@
+# Archivo administrado por Ansible.
+location = /netbox {
+    return 301 /netbox/;
+}
+
+# "^~" evita que los location regex a nivel de servidor (p. ej. el
+# /etc/nginx/default.d/php.conf que instala el paquete php-fpm) capturen
+# las URL de NetBox.
+location ^~ /netbox/static/ {
+    alias /opt/netbox/netbox/static/;
+}
+
+location ^~ /netbox/ {
+    client_max_body_size 25m;
+    proxy_pass http://127.0.0.1:{{ netbox_gunicorn_port }};
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}

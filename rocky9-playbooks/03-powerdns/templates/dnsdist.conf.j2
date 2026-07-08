@@ -1,0 +1,21 @@
+-- Archivo administrado por Ansible. No editar manualmente.
+
+-- Punto de entrada DNS del servidor (UDP y TCP).
+addLocal('127.0.0.1:53')
+addLocal('{{ ansible_default_ipv4.address }}:53')
+
+
+-- Redes autorizadas a consultar.
+setACL({
+{% for network in recursor_allow_from %}
+  '{{ network }}',
+{% endfor %}
+})
+
+-- Backend: el Recursor resuelve todo y reenvía las zonas locales
+-- al Authoritative (127.0.0.1:{{ pdns_auth_port }}).
+newServer({ address = '127.0.0.1:{{ pdns_recursor_port }}', name = 'pdns-recursor' })
+
+-- Caché de respuestas.
+pc = newPacketCache(10000, { maxTTL = 86400 })
+getPool(''):setCache(pc)

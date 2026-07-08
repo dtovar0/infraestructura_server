@@ -1,0 +1,349 @@
+---
+- name: Paso 08 | Desplegar servicios Docker (Authelia, TACACS+, Vaultwarden y WireGuard)
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  # Para desplegar solo algunos servicios:
+  #   sudo ansible-playbook -i localhost, 08-docker-services/playbook.yml \
+  #     -e '{"docker_services": ["vaultwarden", "wireguard"]}'
+  vars:
+    docker_root: /opt/docker
+    docker_services:
+      - authelia
+      - tacacs
+      - vaultwarden
+      - wireguard
+
+    # Estos servicios se despliegan (archivos e imagen) pero quedan abajo:
+    # su configuración tiene valores por completar (certificados, LDAP,
+    # llaves, secretos OIDC) y el contenedor no levantaría. Al completar
+    # la configuración, quita el servicio de esta lista y re-ejecuta.
+    docker_stopped_services:
+      - authelia
+      - tacacs
+
+    # Puertos que cada servicio publica en el host (deben coincidir con los
+    # docker-compose.yml). Se verifican antes del despliegue para fallar con
+    # un mensaje claro si algo más los ocupa.
+    docker_published_ports:
+      - { service: authelia, port: 9091, proto: tcp }
+      - { service: tacacs, port: 49, proto: tcp }
+      - { service: vaultwarden, port: 8222, proto: tcp }
+      - { service: wireguard, port: 51820, proto: udp }
+
+    timezone: America/Monterrey
+
+    # --- Authelia ---
+    authelia_domain: lab.local          # dominio de las cookies de sesión
+    authelia_admin_email: admin@example.com
+
+    # --- Vaultwarden ---
+    vaultwarden_signups_allowed: true   # ponlo en false tras crear tu cuenta
+
+    # --- WireGuard ---
+    wireguard_peers: 3                  # nº de clientes a generar
+    wireguard_serverurl: ""             # vacío = IP principal del servidor
+
+    docker_credentials_file: "{{ playbook_dir }}/../credentials/docker-services.yml"
+
+  pre_tasks:
+    - name: Crear directorio local de credenciales
+      ansible.builtin.file:
+        path: "{{ docker_credentials_file | dirname }}"
+        state: directory
+        mode: "0700"
+      become: false
+
+    - name: Crear credenciales de los servicios Docker la primera vez
+      ansible.builtin.copy:
+        dest: "{{ docker_credentials_file }}"
+        mode: "0600"
+        force: false
+        content: |
+          ---
+          # Authelia
+          authelia_admin_user: admin
+          authelia_admin_password: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+          authelia_jwt_secret: "{{ lookup('password', '/dev/null length=64 chars=ascii_letters,digits') }}"
+          authelia_session_secret: "{{ lookup('password', '/dev/null length=64 chars=ascii_letters,digits') }}"
+          authelia_storage_key: "{{ lookup('password', '/dev/null length=64 chars=ascii_letters,digits') }}"
+          # TACACS+
+          tacacs_key: "{{ lookup('password', '/dev/null length=32 chars=ascii_letters,digits') }}"
+          tacacs_admin_user: admin
+          tacacs_admin_password: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+          tacacs_readonly_user: operador
+          tacacs_readonly_password: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+          tacacs_enable_password: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+          # Vaultwarden
+          vaultwarden_admin_token: "{{ lookup('password', '/dev/null length=48 chars=ascii_letters,digits') }}"
+      become: false
+      no_log: true
+
+    - name: Cargar credenciales de los servicios Docker
+      ansible.builtin.include_vars:
+        file: "{{ docker_credentials_file }}"
+      no_log: true
+
+    - name: Validar Rocky Linux o RHEL 9
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == 'RedHat'
+          - ansible_facts.distribution_major_version == '9'
+        fail_msg: Este paso requiere Rocky Linux o RHEL 9.
+
+  tasks:
+    # Docker CE y el plugin de compose se instalan en 00-dependencias.
+    - name: Asegurar que Docker está activo
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+
+    # ------------------------------------------------------------------
+    # Estructura de directorios y archivos compose
+    # ------------------------------------------------------------------
+    - name: Crear directorios de los servicios
+      ansible.builtin.file:
+        path: "{{ docker_root }}/{{ item }}"
+        state: directory
+        mode: "0755"
+      loop: "{{ docker_services }}"
+
+    # Cada servicio queda autocontenido en /opt/docker/<servicio> con su
+    # docker-compose.yml y su Dockerfile, para tenerlos a la mano.
+    - name: Copiar archivos docker-compose
+      ansible.builtin.copy:
+        src: "{{ item }}/docker-compose.yml"
+        dest: "{{ docker_root }}/{{ item }}/docker-compose.yml"
+        mode: "0644"
+      loop: "{{ docker_services }}"
+
+    - name: Copiar el Dockerfile de cada servicio
+      ansible.builtin.copy:
+        src: "{{ item }}/Dockerfile"
+        dest: "{{ docker_root }}/{{ item }}/Dockerfile"
+        mode: "0644"
+      loop: "{{ docker_services }}"
+
+    # ------------------------------------------------------------------
+    # Authelia
+    # ------------------------------------------------------------------
+    - name: Configurar Authelia
+      when: "'authelia' in docker_services"
+      block:
+        - name: Crear directorio de configuración de Authelia
+          ansible.builtin.file:
+            path: "{{ docker_root }}/authelia/config"
+            state: directory
+            mode: "0755"
+
+        - name: Instalar configuration.yml de Authelia
+          ansible.builtin.template:
+            src: authelia/configuration.yml.j2
+            dest: "{{ docker_root }}/authelia/config/configuration.yml"
+            mode: "0600"
+          no_log: true
+          register: authelia_config
+
+        - name: Escribir TZ de Authelia
+          ansible.builtin.copy:
+            content: "TZ={{ timezone }}\n"
+            dest: "{{ docker_root }}/authelia/.env"
+            mode: "0644"
+
+        - name: Comprobar si ya existe la base de usuarios de Authelia
+          ansible.builtin.stat:
+            path: "{{ docker_root }}/authelia/config/users_database.yml"
+          register: authelia_users_file
+
+        - name: Generar hash argon2 de la contraseña del admin
+          ansible.builtin.command:
+            argv:
+              - docker
+              - run
+              - --rm
+              - authelia/authelia:4.39
+              - authelia
+              - crypto
+              - hash
+              - generate
+              - argon2
+              - --password
+              - "{{ authelia_admin_password }}"
+          register: authelia_hash_out
+          changed_when: false
+          no_log: true
+          when: not authelia_users_file.stat.exists
+
+        - name: Instalar users_database.yml de Authelia
+          ansible.builtin.template:
+            src: authelia/users_database.yml.j2
+            dest: "{{ docker_root }}/authelia/config/users_database.yml"
+            mode: "0600"
+          vars:
+            authelia_admin_hash: "{{ authelia_hash_out.stdout | regex_search('\\$argon2id\\$\\S+') }}"
+          no_log: true
+          when: not authelia_users_file.stat.exists
+
+    # ------------------------------------------------------------------
+    # TACACS+
+    # ------------------------------------------------------------------
+    - name: Configurar TACACS+
+      when: "'tacacs' in docker_services"
+      block:
+        # El docker-compose monta ./etc en /etc/tac_plus y ./logs en
+        # /var/log/tac_plus; redes/ guarda los address file (*.cidr) que
+        # referencia la configuración.
+        - name: Crear directorios de configuración y logs de TACACS+
+          ansible.builtin.file:
+            path: "{{ docker_root }}/tacacs/{{ item }}"
+            state: directory
+            mode: "0755"
+          loop:
+            - etc
+            - etc/redes
+            - logs
+
+        - name: Instalar tac_plus.cfg
+          ansible.builtin.template:
+            src: tacacs/tac_plus.cfg.j2
+            dest: "{{ docker_root }}/tacacs/etc/tac_plus.cfg"
+            mode: "0644"
+          no_log: true
+          register: tacacs_config
+
+    # ------------------------------------------------------------------
+    # Vaultwarden y WireGuard (solo variables de entorno)
+    # ------------------------------------------------------------------
+    - name: Instalar .env de Vaultwarden
+      ansible.builtin.template:
+        src: vaultwarden/env.j2
+        dest: "{{ docker_root }}/vaultwarden/.env"
+        mode: "0600"
+      no_log: true
+      when: "'vaultwarden' in docker_services"
+
+    - name: Instalar .env de WireGuard
+      ansible.builtin.template:
+        src: wireguard/env.j2
+        dest: "{{ docker_root }}/wireguard/.env"
+        mode: "0600"
+      when: "'wireguard' in docker_services"
+
+    # ------------------------------------------------------------------
+    # Despliegue
+    # ------------------------------------------------------------------
+    # El puerto se considera libre si nadie escucha en él o si quien lo ocupa
+    # es el propio contenedor del servicio (re-ejecución idempotente).
+    - name: Verificar que los puertos publicados en el host están libres
+      ansible.builtin.shell: |
+        set -o pipefail
+        busy="$(ss -Hln{{ 't' if item.proto == 'tcp' else 'u' }} 'sport = :{{ item.port }}')"
+        [ -z "$busy" ] && exit 0
+        owner="$(docker ps --filter publish={{ item.port }}{{ '/udp' if item.proto == 'udp' else '' }} --format '{{ "{{.Names}}" }}')"
+        [ "$owner" = "{{ item.service }}" ] && exit 0
+        holder="$(ss -Hlnp{{ 't' if item.proto == 'tcp' else 'u' }} 'sport = :{{ item.port }}' | head -n1)"
+        echo "El puerto {{ item.port }}/{{ item.proto }} que necesita {{ item.service }} ya está en uso por: ${owner:-$holder}"
+        exit 1
+      args:
+        executable: /bin/bash
+      changed_when: false
+      loop: "{{ docker_published_ports | selectattr('service', 'in', docker_services) | list }}"
+      loop_control:
+        label: "{{ item.service }} ({{ item.port }}/{{ item.proto }})"
+
+    # Compila la imagen local infra-<servicio>:local a partir del Dockerfile
+    # de cada carpeta (--pull refresca la imagen base del registro).
+    # Con reintentos: las descargas desde los registros/CDN fallan a veces
+    # con timeouts transitorios (p. ej. "TLS handshake timeout").
+    - name: Compilar las imágenes de los servicios
+      ansible.builtin.command:
+        cmd: docker compose build --pull
+        chdir: "{{ docker_root }}/{{ item }}"
+      loop: "{{ docker_services }}"
+      changed_when: true
+      register: docker_build
+      until: docker_build is succeeded
+      retries: 3
+      delay: 10
+
+    - name: Levantar los servicios con docker compose
+      community.docker.docker_compose_v2:
+        project_src: "{{ docker_root }}/{{ item }}"
+        state: present
+      loop: "{{ docker_services | difference(docker_stopped_services) }}"
+      register: docker_up
+      until: docker_up is succeeded
+      retries: 3
+      delay: 10
+
+    - name: Bajar los servicios con configuración por completar
+      community.docker.docker_compose_v2:
+        project_src: "{{ docker_root }}/{{ item }}"
+        state: absent
+      loop: "{{ docker_stopped_services | intersect(docker_services) }}"
+
+    - name: Crear una unidad systemd por servicio Docker
+      ansible.builtin.template:
+        src: templates/docker-compose-systemd.service.j2
+        dest: "/etc/systemd/system/infra-{{ item }}.service"
+        mode: "0644"
+      loop: "{{ docker_services }}"
+
+    - name: Habilitar y activar las unidades systemd de servicios Docker
+      ansible.builtin.systemd_service:
+        name: "infra-{{ item }}.service"
+        enabled: true
+        state: started
+        daemon_reload: true
+      loop: "{{ docker_services | difference(docker_stopped_services) }}"
+
+    - name: Deshabilitar las unidades de los servicios detenidos
+      ansible.builtin.systemd_service:
+        name: "infra-{{ item }}.service"
+        enabled: false
+        state: stopped
+        daemon_reload: true
+      loop: "{{ docker_stopped_services | intersect(docker_services) }}"
+
+    # Las unidades son Type=oneshot con RemainAfterExit=yes: systemd las deja en
+    # "active (exited)" y service_facts las reporta como "stopped", así que la
+    # verificación se hace con systemctl directamente.
+    - name: Verificar que las unidades systemd quedaron activas
+      ansible.builtin.command: systemctl is-active infra-{{ item }}.service
+      register: infra_unit_active
+      changed_when: false
+      failed_when: infra_unit_active.stdout != 'active'
+      loop: "{{ docker_services | difference(docker_stopped_services) }}"
+
+    - name: Verificar que las unidades systemd quedaron habilitadas
+      ansible.builtin.command: systemctl is-enabled infra-{{ item }}.service
+      register: infra_unit_enabled
+      changed_when: false
+      failed_when: infra_unit_enabled.stdout != 'enabled'
+      loop: "{{ docker_services | difference(docker_stopped_services) }}"
+
+    # Docker publica los puertos con sus propias reglas de iptables; se
+    # declaran también en firewalld para documentar los servicios expuestos.
+    - name: Abrir los puertos publicados en firewalld
+      ansible.posix.firewalld:
+        port: "{{ item.port }}/{{ item.proto }}"
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: "{{ docker_published_ports | selectattr('service', 'in', docker_services | difference(docker_stopped_services)) | list }}"
+      loop_control:
+        label: "{{ item.service }} ({{ item.port }}/{{ item.proto }})"
+
+    - name: Mostrar resumen
+      ansible.builtin.debug:
+        msg:
+          - "Servicios desplegados en {{ docker_root }}: {{ docker_services | join(', ') }}"
+          - "Detenidos (configuración por completar): {{ docker_stopped_services | join(', ') }}"
+          - "Authelia:    abajo; completa certificados, LDAP y OIDC en {{ docker_root }}/authelia/config/configuration.yml"
+          - "TACACS+:     abajo; completa LDAP, llaves y syslog en {{ docker_root }}/tacacs/etc/tac_plus.cfg"
+          - "Vaultwarden: http://{{ ansible_default_ipv4.address }}:8222 (admin en /admin)"
+          - "WireGuard:   {{ ansible_default_ipv4.address }}:51820/udp (configs de peers en {{ docker_root }}/wireguard/config)"
+          - "Credenciales: credentials/docker-services.yml"

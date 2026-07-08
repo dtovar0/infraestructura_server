@@ -68,14 +68,24 @@
         state: present
       when: ansible_os_family == 'Debian'
 
+    # La clave se importa antes de definir el repo: con repo_gpgcheck activado,
+    # dnf pediría confirmación interactiva para importarla y el playbook fallaría.
+    - name: Importar clave GPG de Grafana (RHEL/Rocky)
+      ansible.builtin.rpm_key:
+        key: https://packages.grafana.com/gpg.key
+        state: present
+      when: ansible_os_family == 'RedHat'
+
     - name: Añadir repositorio de Grafana (RHEL/Rocky)
       ansible.builtin.yum_repository:
         name: grafana
-        description: Grafana OSS Repository
-        baseurl: https://rpm.grafana.com
+        description: Grafana OSS
+        baseurl: https://packages.grafana.com/oss/rpm
         gpgcheck: true
         repo_gpgcheck: true
-        gpgkey: https://rpm.grafana.com/gpg.key
+        gpgkey: https://packages.grafana.com/gpg.key
+        sslverify: true
+        sslcacert: /etc/pki/tls/certs/ca-bundle.crt
         enabled: true
       when: ansible_os_family == 'RedHat'
 
@@ -151,15 +161,6 @@
     # ------------------------------------------------------------------
     # Comprobación final
     # ------------------------------------------------------------------
-    - name: Esperar a que Grafana responda
-      ansible.builtin.uri:
-        url: "http://127.0.0.1:{{ grafana_http_port }}/api/health"
-        status_code: 200
-      register: grafana_ping
-      retries: 24
-      delay: 5
-      until: grafana_ping.status | default(0) == 200
-
     - name: Resumen de la instalación
       ansible.builtin.debug:
         msg:

@@ -1,0 +1,14 @@
+---
+# Las zonas autoritativas se dan de alta en el paso 09-dns; este paso solo
+# instala y configura los servicios DNS.
+
+# Dominio que Poweradmin sugiere por defecto al crear zonas (solo cosmético;
+# usa el mismo que pases al paso 09-dns).
+pdns_default_domain: prueba.local
+
+# Redes autorizadas a consultar el Recursor. No uses 0.0.0.0/0.
+recursor_allow_from:
+  - 127.0.0.0/8
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16

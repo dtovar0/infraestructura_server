@@ -1,0 +1,15 @@
+<?php
+/* Archivo administrado por Ansible. No editar manualmente. */
+
+$database_type     = 'mysql';
+$database_default  = '{{ cacti_db_name }}';
+$database_hostname = 'localhost';
+$database_username = '{{ cacti_db_user }}';
+$database_password = '{{ cacti_db_password }}';
+$database_port     = '3306';
+$database_retries  = 5;
+$database_ssl      = false;
+$database_persist  = false;
+
+$url_path = '/cacti/';
+$poller_id = 1;

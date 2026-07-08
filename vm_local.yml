@@ -1,0 +1,55 @@
+- name: Create a new KVM virtual machine
+  hosts: localhost
+  vars:
+    vm_name: "SRVMON-001"
+    vm_memory: 4096  # in MB
+    vm_vcpus: 4
+    disk_size: 40G   # disk size with unit (G, M)
+    iso_path: "/home/dtovar/Descargas/Rocky-9.8-x86_64-minimal.iso"
+    disk_path: "/var/lib/libvirt/images/{{ vm_name }}.qcow2"
+  
+  tasks:
+    - name: Create storage volume
+      community.libvirt.virt_volume:
+        name: "{{ vm_name }}.qcow2"
+        pool: default
+
+    - name: Create new VM
+      community.libvirt.virt:
+        name: "{{ vm_name }}"
+        command: define
+        xml: |
+          <domain type='kvm'>
+            <name>{{ vm_name }}</name>
+            <memory unit='MiB'>{{ vm_memory }}</memory>
+            <vcpu>{{ vm_vcpus }}</vcpu>
+            <os>
+              <type arch='x86_64' machine='pc-q35-5.1'>hvm</type>
+              <boot dev='hd'/>
+              <boot dev='cdrom'/>
+            </os>
+            <devices>
+              <disk type='file' device='disk'>
+                <driver name='qemu' type='qcow2'/>
+                <source file='{{ disk_path }}'/>
+                <target dev='vda' bus='virtio'/>
+              </disk>
+              <disk type='file' device='cdrom'>
+                <driver name='qemu' type='raw'/>
+                <source file='{{ iso_path }}'/>
+                <target dev='sda' bus='sata'/>
+                <readonly/>
+              </disk>
+              <graphics type='vnc' port='-1' listen='0.0.0.0'/>
+              <video>
+                <model type='virtio' heads='1' primary='yes'/>
+              </video>
+            </devices>
+          </domain>
+      register: vm_created
+
+    - name: Start the new VM
+      community.libvirt.virt:
+        name: "{{ vm_name }}"
+        command: start
+      when: vm_created.changed

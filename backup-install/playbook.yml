@@ -1,0 +1,189 @@
+---
+- name: Respaldar instalaciones y configuraciones existentes
+  hosts: backup
+  become: true
+  gather_facts: true
+  vars_files:
+    - "{{ playbook_dir }}/../config.yml"
+  vars:
+    backup_root: "/var/backups/infraestructura-server/{{ ansible_date_time.iso8601_basic_short }}"
+    mysql_databases:
+      - { name: powerdns, user: powerdns, password: "{{ pdns_db_password | default('') }}", enabled: true }
+      - { name: zabbix, user: zabbix, password: "{{ zabbix_db_password | default('') }}", enabled: "{{ 'zabbix' in monitoring_systems }}" }
+      - { name: pandora, user: pandora, password: "{{ pandora_db_password | default('') }}", enabled: "{{ 'pandora' in monitoring_systems }}" }
+      - { name: cacti, user: cacti, password: "{{ cacti_db_password | default('') }}", enabled: "{{ 'cacti' in monitoring_systems }}" }
+    sqlite_databases:
+      - { name: grafana, path: /var/lib/grafana/grafana.db }
+      - { name: authelia, path: /opt/docker-services/authelia/config/db.sqlite3 }
+      - { name: vaultwarden, path: /opt/docker-services/vaultwarden/data/db.sqlite3 }
+
+  tasks:
+    - name: Crear directorio privado del respaldo
+      ansible.builtin.file:
+        path: "{{ backup_root }}/{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      loop: [config, databases]
+
+    - name: Copiar configuraciones existentes en un archivo comprimido
+      ansible.builtin.shell: |
+        set -o pipefail
+        set --
+        for path in \
+          /etc/nginx /etc/httpd /etc/apache2 /etc/grafana /etc/graylog \
+          /etc/opensearch /etc/zabbix /etc/pandora /etc/cacti \
+          /etc/pdns.conf /etc/pdns /etc/powerdns /etc/redis* /etc/mongod.conf \
+          /opt/docker-services /opt/netbox/netbox/netbox/configuration.py; do
+          [ -e "$path" ] && set -- "$@" "$path"
+        done
+        if [ "$#" -gt 0 ]; then
+          tar -czpf "{{ backup_root }}/config/system-configs.tar.gz" "$@"
+        else
+          touch "{{ backup_root }}/config/no-existing-configs"
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Detectar cliente PostgreSQL
+      ansible.builtin.command: bash -lc "command -v psql"
+      register: postgresql_client
+      changed_when: false
+      failed_when: false
+
+    - name: Detectar base PostgreSQL de NetBox
+      ansible.builtin.command:
+        argv: [runuser, -u, postgres, --, psql, -Atqc, "SELECT 1 FROM pg_database WHERE datname='netbox'"]
+      register: netbox_db_exists
+      changed_when: false
+      when: postgresql_client.rc == 0
+
+    - name: Respaldar PostgreSQL de NetBox
+      ansible.builtin.shell: >-
+        set -o pipefail &&
+        runuser -u postgres -- pg_dump --format=custom netbox
+        > {{ backup_root }}/databases/netbox.dump
+      args:
+        executable: /bin/bash
+      when:
+        - not (netbox_db_exists.skipped | default(false))
+        - netbox_db_exists.stdout | default('') | trim == '1'
+
+    - name: Proteger dump PostgreSQL de NetBox
+      ansible.builtin.file:
+        path: "{{ backup_root }}/databases/netbox.dump"
+        owner: root
+        group: root
+        mode: "0600"
+      when:
+        - not (netbox_db_exists.skipped | default(false))
+        - netbox_db_exists.stdout | default('') | trim == '1'
+
+    - name: Detectar cliente MariaDB/MySQL
+      ansible.builtin.command: bash -lc "command -v mysql"
+      register: mysql_client
+      changed_when: false
+      failed_when: false
+
+    - name: Detectar bases MariaDB/MySQL existentes
+      ansible.builtin.command:
+        argv: [mysql, "-u{{ item.user }}", --batch, --skip-column-names, -e, "SHOW DATABASES LIKE '{{ item.name }}'"]
+      environment:
+        MYSQL_PWD: "{{ item.password }}"
+      loop: "{{ mysql_databases }}"
+      register: mysql_database_checks
+      changed_when: false
+      no_log: true
+      when:
+        - mysql_client.rc == 0
+        - item.enabled | bool
+
+    - name: Respaldar bases MariaDB/MySQL existentes
+      ansible.builtin.shell: >-
+        set -o pipefail && mysqldump --single-transaction --routines --events
+        -u{{ item.item.user }} --databases {{ item.item.name }} | gzip -c >
+        {{ backup_root }}/databases/{{ item.item.name }}.sql.gz
+      args:
+        executable: /bin/bash
+      environment:
+        MYSQL_PWD: "{{ item.item.password }}"
+      loop: "{{ mysql_database_checks.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      no_log: true
+      when:
+        - not (item.skipped | default(false))
+        - item.stdout | trim == item.item.name
+
+    - name: Detectar herramienta mongodump
+      ansible.builtin.command: bash -lc "command -v mongodump"
+      register: mongodump_command
+      changed_when: false
+      failed_when: false
+
+    - name: Respaldar MongoDB de Graylog
+      ansible.builtin.command:
+        argv:
+          - mongodump
+          - "--archive={{ backup_root }}/databases/mongodb.archive.gz"
+          - --gzip
+      when: mongodump_command.rc == 0
+
+    - name: Detectar bases SQLite existentes
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      loop: "{{ sqlite_databases }}"
+      register: sqlite_database_checks
+
+    - name: Respaldar bases SQLite mediante la API de backup
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "import sqlite3; src=sqlite3.connect(r'{{ item.item.path }}'); dst=sqlite3.connect(r'{{ backup_root }}/databases/{{ item.item.name }}.sqlite3'); src.backup(dst); dst.close(); src.close()"
+      loop: "{{ sqlite_database_checks.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when: item.stat.exists
+
+    - name: Recopilar servicios para respaldar OpenSearch de forma consistente
+      ansible.builtin.service_facts:
+
+    - name: Detectar datos existentes de OpenSearch
+      ansible.builtin.stat:
+        path: /var/lib/opensearch
+      register: opensearch_data
+
+    - name: Respaldar datos de OpenSearch con el servicio detenido
+      when: opensearch_data.stat.exists
+      block:
+        - name: Detener OpenSearch antes de copiar sus datos
+          ansible.builtin.systemd:
+            name: opensearch
+            state: stopped
+          when:
+            - "'opensearch.service' in ansible_facts.services"
+            - ansible_facts.services['opensearch.service'].state == 'running'
+
+        - name: Comprimir datos de OpenSearch
+          community.general.archive:
+            path: /var/lib/opensearch
+            dest: "{{ backup_root }}/databases/opensearch-data.tar.gz"
+            format: gz
+            owner: root
+            group: root
+            mode: "0600"
+      always:
+        - name: Volver a iniciar OpenSearch después del respaldo
+          ansible.builtin.systemd:
+            name: opensearch
+            state: started
+          when:
+            - "'opensearch.service' in ansible_facts.services"
+            - ansible_facts.services['opensearch.service'].state == 'running'
+
+    - name: Registrar ubicación del respaldo
+      ansible.builtin.debug:
+        msg: "Respaldo previo completado en {{ backup_root }}"

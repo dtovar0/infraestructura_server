@@ -1,0 +1,238 @@
+---
+- name: Paso 05 | Instalar Grafana OSS
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    grafana_http_port: 3000
+    # FQDN público de Grafana y URL de Authelia para el OAuth genérico.
+    grafana_domain: grafana0.vivaro.com
+    grafana_authelia_url: https://authelia.vivaro.com
+    # "grafana" instala la última estable; usa p.ej. "grafana-11.6.*" para fijar rama.
+    grafana_package: grafana
+    grafana_repo_gpg_key: https://packages.grafana.com/gpg.key
+    grafana_repo_baseurl: https://packages.grafana.com/oss/rpm
+    grafana_credentials_file: "{{ playbook_dir }}/../credentials/grafana.yml"
+
+  pre_tasks:
+    - name: Crear directorio local de credenciales
+      ansible.builtin.file:
+        path: "{{ grafana_credentials_file | dirname }}"
+        state: directory
+        mode: "0700"
+      become: false
+
+    - name: Crear credenciales de Grafana la primera vez
+      ansible.builtin.copy:
+        dest: "{{ grafana_credentials_file }}"
+        mode: "0600"
+        force: false
+        content: |
+          ---
+          grafana_admin_user: admin
+          grafana_admin_password: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+      become: false
+      no_log: true
+
+    - name: Cargar credenciales de Grafana
+      ansible.builtin.include_vars:
+        file: "{{ grafana_credentials_file }}"
+      no_log: true
+
+    - name: Validar Rocky Linux o RHEL 9
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == 'RedHat'
+          - ansible_facts.distribution_major_version == '9'
+        fail_msg: Este paso requiere Rocky Linux o RHEL 9.
+
+  tasks:
+    - name: Detener Grafana antes de reconstruir
+      ansible.builtin.systemd_service:
+        name: grafana-server
+        state: stopped
+      failed_when: false
+
+    # Reinstalación limpia: el paquete se desinstala y reinstala partiendo
+    # de configuración de fábrica. Los datos (dashboards, usuarios,
+    # fuentes de datos) se conservan en /var/lib/grafana.
+    - name: Desinstalar Grafana anterior
+      ansible.builtin.dnf:
+        name: grafana
+        state: absent
+
+    - name: Eliminar configuración residual de Grafana
+      ansible.builtin.file:
+        path: /etc/grafana
+        state: absent
+
+    # La clave se importa antes de definir el repo: con repo_gpgcheck activado,
+    # dnf pediría confirmación interactiva para importarla y el playbook fallaría.
+    - name: Importar la clave GPG del repositorio de Grafana
+      ansible.builtin.rpm_key:
+        key: "{{ grafana_repo_gpg_key }}"
+        state: present
+
+    - name: Configurar el repositorio oficial de Grafana
+      ansible.builtin.yum_repository:
+        name: grafana
+        description: Grafana OSS
+        baseurl: "{{ grafana_repo_baseurl }}"
+        gpgcheck: true
+        repo_gpgcheck: true
+        gpgkey: "{{ grafana_repo_gpg_key }}"
+        sslverify: true
+        sslcacert: /etc/pki/tls/certs/ca-bundle.crt
+        enabled: true
+
+    - name: Instalar Grafana
+      ansible.builtin.dnf:
+        name: "{{ grafana_package }}"
+        state: present
+
+    # Grafana solo escucha en localhost; Nginx lo publica en /grafana/.
+    - name: Configurar Grafana para servirse bajo /grafana/
+      community.general.ini_file:
+        path: /etc/grafana/grafana.ini
+        section: server
+        option: "{{ item.option }}"
+        value: "{{ item.value }}"
+        owner: root
+        group: grafana
+        mode: "0640"
+      loop:
+        - { option: http_addr, value: 127.0.0.1 }
+        - { option: http_port, value: "{{ grafana_http_port }}" }
+        - { option: domain, value: "{{ grafana_domain }}" }
+        - { option: root_url, value: "%(protocol)s://%(domain)s/grafana/" }
+        - { option: serve_from_sub_path, value: "true" }
+
+    # Inicio de sesión contra Authelia (OIDC). El client_secret queda como
+    # SECRET hasta darlo de alta en la configuración de Authelia.
+    - name: Configurar OAuth genérico contra Authelia
+      community.general.ini_file:
+        path: /etc/grafana/grafana.ini
+        section: auth.generic_oauth
+        option: "{{ item.option }}"
+        value: "{{ item.value }}"
+        owner: root
+        group: grafana
+        mode: "0640"
+      loop:
+        - { option: enabled, value: "true" }
+        - { option: name, value: Authelia }
+        - { option: allow_sign_up, value: "true" }
+        - { option: client_id, value: grafana }
+        - { option: client_secret, value: SECRET }
+        - { option: scopes, value: openid profile email groups }
+        - { option: auth_url, value: "{{ grafana_authelia_url }}/api/oidc/authorization" }
+        - { option: token_url, value: "{{ grafana_authelia_url }}/api/oidc/token" }
+        - { option: api_url, value: "{{ grafana_authelia_url }}/api/oidc/userinfo" }
+        - { option: signout_redirect_url, value: "{{ grafana_authelia_url }}/logout" }
+        - { option: use_pkce, value: "true" }
+        - { option: login_attribute_path, value: sub }
+        - { option: name_attribute_path, value: name }
+        - { option: email_attribute_path, value: email }
+        - { option: skip_org_role_sync, value: "true" }
+      loop_control:
+        label: "{{ item.option }}"
+
+    - name: Configurar Nginx para publicar Grafana
+      ansible.builtin.template:
+        src: templates/nginx-grafana.conf.j2
+        dest: /etc/nginx/default.d/grafana.conf
+        mode: "0644"
+
+    - name: Validar configuración de Nginx
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Permitir que Nginx actúe como proxy mediante SELinux
+      ansible.posix.seboolean:
+        name: httpd_can_network_connect
+        state: true
+        persistent: true
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Iniciar Grafana y Nginx
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      loop:
+        - grafana-server
+        - nginx
+
+    - name: Esperar a que Grafana responda a través de Nginx
+      ansible.builtin.uri:
+        url: "http://127.0.0.1/grafana/api/health"
+        status_code: 200
+      register: grafana_health
+      until: grafana_health.status | default(0) == 200
+      retries: 12
+      delay: 5
+
+    # grafana-cli modifica la base SQLite directamente; con el servidor
+    # activo falla con "database is locked", así que se detiene primero.
+    - name: Detener Grafana para restablecer la contraseña
+      ansible.builtin.systemd_service:
+        name: grafana-server
+        state: stopped
+
+    # Se restablece en cada ejecución para que siempre coincida con
+    # credentials/grafana.yml (el ajuste admin_password del ini solo
+    # aplica en la primera inicialización). La contraseña viaja por stdin
+    # para que no aparezca en argumentos ni en la salida de errores.
+    - name: Establecer contraseña del administrador de Grafana
+      ansible.builtin.command:
+        argv:
+          - grafana-cli
+          - --homepath
+          - /usr/share/grafana
+          - --config
+          - /etc/grafana/grafana.ini
+          # Rutas que el servicio recibe de /etc/sysconfig/grafana-server;
+          # sin esto el CLI usaría /usr/share/grafana/data y fallaría.
+          - --configOverrides
+          - >-
+            cfg:default.paths.data=/var/lib/grafana
+            cfg:default.paths.logs=/var/log/grafana
+            cfg:default.paths.plugins=/var/lib/grafana/plugins
+            cfg:default.paths.provisioning=/etc/grafana/provisioning
+          - admin
+          - reset-admin-password
+          - --password-from-stdin
+        stdin: "{{ grafana_admin_password }}"
+      become_user: grafana
+      changed_when: true
+
+    - name: Arrancar Grafana con la contraseña aplicada
+      ansible.builtin.systemd_service:
+        name: grafana-server
+        state: started
+
+    - name: Esperar a que Grafana vuelva a responder
+      ansible.builtin.uri:
+        url: "http://127.0.0.1/grafana/api/health"
+        status_code: 200
+      register: grafana_health_final
+      until: grafana_health_final.status | default(0) == 200
+      retries: 12
+      delay: 5
+
+    - name: Abrir HTTP para el frontend de Grafana
+      ansible.posix.firewalld:
+        service: http
+        permanent: true
+        immediate: true
+        state: enabled
+
+    - name: Mostrar resumen
+      ansible.builtin.debug:
+        msg:
+          - "Grafana OSS quedó instalado."
+          - "URL: http://{{ ansible_default_ipv4.address }}/grafana/"
+          - "Credenciales: credentials/grafana.yml"

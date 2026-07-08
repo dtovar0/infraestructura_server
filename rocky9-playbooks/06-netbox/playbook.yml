@@ -1,0 +1,312 @@
+---
+- name: Paso 06 | Instalar NetBox
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    netbox_version: "4.6.4"           # revisa la última en https://github.com/netbox-community/netbox/releases
+    netbox_home: "/opt/netbox-{{ netbox_version }}"
+    netbox_db_name: netboxdb
+    netbox_db_user: usr_netbox
+    netbox_admin_email: admin@example.com
+    netbox_allowed_hosts: ["*"]
+    netbox_gunicorn_port: 8001
+    # Python que usará el venv de NetBox (4.6 requiere 3.12+).
+    netbox_python: /usr/bin/python3.12
+    netbox_credentials_file: "{{ playbook_dir }}/../credentials/netbox.yml"
+
+  pre_tasks:
+    - name: Crear directorio local de credenciales
+      ansible.builtin.file:
+        path: "{{ netbox_credentials_file | dirname }}"
+        state: directory
+        mode: "0700"
+      become: false
+
+    - name: Crear credenciales de NetBox la primera vez
+      ansible.builtin.copy:
+        dest: "{{ netbox_credentials_file }}"
+        mode: "0600"
+        force: false
+        content: |
+          ---
+          netbox_db_password: "{{ lookup('password', '/dev/null length=32 chars=ascii_letters,digits') }}"
+          netbox_secret_key: "{{ lookup('password', '/dev/null length=60 chars=ascii_letters,digits') }}"
+          # Pepper de tokens API v2 (NetBox >= 4.4): mínimo 50 caracteres.
+          netbox_token_pepper: "{{ lookup('password', '/dev/null length=64 chars=ascii_letters,digits') }}"
+          netbox_admin_user: admin
+          netbox_admin_password: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+      become: false
+      no_log: true
+
+    - name: Cargar credenciales de NetBox
+      ansible.builtin.include_vars:
+        file: "{{ netbox_credentials_file }}"
+      no_log: true
+
+    - name: Validar Rocky Linux o RHEL 9
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == 'RedHat'
+          - ansible_facts.distribution_major_version == '9'
+        fail_msg: Este paso requiere Rocky Linux o RHEL 9.
+
+  tasks:
+    # ------------------------------------------------------------------
+    # Dependencias: PostgreSQL 16, Redis y toolchain de compilación
+    # ------------------------------------------------------------------
+    - name: Habilitar módulo postgresql:16
+      ansible.builtin.command: dnf -y module enable postgresql:16
+      register: pg_module
+      changed_when: "'Enabling' in pg_module.stdout or 'Habilitando' in pg_module.stdout"
+
+    - name: Instalar PostgreSQL, Redis y dependencias de NetBox
+      ansible.builtin.dnf:
+        name:
+          - acl
+          - gcc
+          - libffi-devel
+          - libpq-devel
+          - libxml2-devel
+          - libxslt-devel
+          - openssl-devel
+          - policycoreutils-python-utils
+          - postgresql-server
+          - python3-psycopg2
+          - python3.12
+          - python3.12-devel
+          - redhat-rpm-config
+          - redis
+          - tar
+        state: present
+
+    # ------------------------------------------------------------------
+    # PostgreSQL
+    # ------------------------------------------------------------------
+    - name: Inicializar PostgreSQL
+      ansible.builtin.command: postgresql-setup --initdb
+      args:
+        creates: /var/lib/pgsql/data/PG_VERSION
+
+    - name: Arrancar y habilitar PostgreSQL
+      ansible.builtin.systemd_service:
+        name: postgresql
+        enabled: true
+        state: started
+
+    - name: Permitir autenticación por contraseña en localhost
+      community.postgresql.postgresql_pg_hba:
+        dest: /var/lib/pgsql/data/pg_hba.conf
+        contype: host
+        databases: all
+        users: all
+        source: "{{ item }}"
+        method: scram-sha-256
+      loop:
+        - 127.0.0.1/32
+        - "::1/128"
+      register: netbox_pg_hba
+
+    - name: Reiniciar PostgreSQL tras cambiar pg_hba
+      ansible.builtin.systemd_service:
+        name: postgresql
+        state: restarted
+      when: netbox_pg_hba is changed
+
+    - name: Crear usr_netbox en PostgreSQL
+      community.postgresql.postgresql_user:
+        name: "{{ netbox_db_user }}"
+        password: "{{ netbox_db_password }}"
+      become_user: postgres
+      no_log: true
+
+    - name: Crear netboxdb
+      community.postgresql.postgresql_db:
+        name: "{{ netbox_db_name }}"
+        owner: "{{ netbox_db_user }}"
+      become_user: postgres
+
+    # ------------------------------------------------------------------
+    # Redis
+    # ------------------------------------------------------------------
+    - name: Arrancar y habilitar Redis
+      ansible.builtin.systemd_service:
+        name: redis
+        enabled: true
+        state: started
+
+    # ------------------------------------------------------------------
+    # NetBox
+    # ------------------------------------------------------------------
+    - name: Crear usuario de sistema netbox
+      ansible.builtin.user:
+        name: netbox
+        system: true
+        shell: /usr/sbin/nologin
+        home: /opt/netbox
+        create_home: false
+
+    - name: Descargar y extraer NetBox {{ netbox_version }}
+      ansible.builtin.unarchive:
+        src: "https://github.com/netbox-community/netbox/archive/refs/tags/v{{ netbox_version }}.tar.gz"
+        dest: /opt
+        remote_src: true
+        creates: "{{ netbox_home }}"
+      register: netbox_extracted
+
+    - name: Crear enlace simbólico /opt/netbox
+      ansible.builtin.file:
+        src: "{{ netbox_home }}"
+        dest: /opt/netbox
+        state: link
+
+    - name: Configurar configuration.py
+      ansible.builtin.template:
+        src: templates/configuration.py.j2
+        dest: /opt/netbox/netbox/netbox/configuration.py
+        owner: root
+        group: netbox
+        mode: "0640"
+      no_log: true
+
+    - name: Copiar configuración de gunicorn
+      ansible.builtin.copy:
+        src: /opt/netbox/contrib/gunicorn.py
+        dest: /opt/netbox/gunicorn.py
+        remote_src: true
+        mode: "0644"
+
+    - name: Comprobar si ya existe el venv de NetBox
+      ansible.builtin.stat:
+        path: "{{ netbox_home }}/venv/bin/python"
+      register: netbox_venv
+
+    - name: Ejecutar upgrade.sh con supervisión (máximo 30 minutos)
+      ansible.builtin.command: /opt/netbox/upgrade.sh
+      args:
+        chdir: /opt/netbox
+      environment:
+        PYTHON: "{{ netbox_python }}"
+        PIP_DISABLE_PIP_VERSION_CHECK: "1"
+        PIP_DEFAULT_TIMEOUT: "60"
+        PIP_RETRIES: "3"
+      when: netbox_extracted is changed or not netbox_venv.stat.exists
+      async: 1800
+      poll: 10
+      changed_when: true
+
+    - name: Dar permisos al usuario netbox sobre media, reports y scripts
+      ansible.builtin.file:
+        path: "/opt/netbox/netbox/{{ item }}"
+        state: directory
+        owner: netbox
+        recurse: true
+      loop:
+        - media
+        - reports
+        - scripts
+
+    - name: Crear o actualizar superusuario de NetBox
+      ansible.builtin.command:
+        argv:
+          - /opt/netbox/venv/bin/python
+          - manage.py
+          - shell
+          - -c
+          - >-
+            import os;
+            from django.contrib.auth import get_user_model;
+            User = get_user_model();
+            user, created = User.objects.get_or_create(username=os.environ['NETBOX_ADMIN_USER']);
+            user.email = os.environ['NETBOX_ADMIN_EMAIL'];
+            user.is_staff = True;
+            user.is_superuser = True;
+            user.is_active = True;
+            user.set_password(os.environ['NETBOX_ADMIN_PASSWORD']);
+            user.save()
+      args:
+        chdir: /opt/netbox/netbox
+      environment:
+        NETBOX_ADMIN_USER: "{{ netbox_admin_user }}"
+        NETBOX_ADMIN_EMAIL: "{{ netbox_admin_email }}"
+        NETBOX_ADMIN_PASSWORD: "{{ netbox_admin_password }}"
+      changed_when: true
+      no_log: true
+
+    - name: Instalar unidades systemd de NetBox
+      ansible.builtin.copy:
+        src: "/opt/netbox/contrib/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        remote_src: true
+        mode: "0644"
+      loop:
+        - netbox.service
+        - netbox-rq.service
+
+    # ------------------------------------------------------------------
+    # Nginx y SELinux
+    # ------------------------------------------------------------------
+    - name: Configurar Nginx para publicar NetBox
+      ansible.builtin.template:
+        src: templates/nginx-netbox.conf.j2
+        dest: /etc/nginx/default.d/netbox.conf
+        mode: "0644"
+
+    - name: Validar configuración de Nginx
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Permitir que Nginx conecte con gunicorn mediante SELinux
+      ansible.posix.seboolean:
+        name: httpd_can_network_connect
+        state: true
+        persistent: true
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Etiquetar los estáticos de NetBox para Nginx (SELinux)
+      community.general.sefcontext:
+        target: "/opt/netbox[^/]*/netbox/static(/.*)?"
+        setype: httpd_sys_content_t
+        state: present
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+      register: netbox_sefcontext
+
+    - name: Aplicar contexto SELinux a los estáticos
+      ansible.builtin.command: restorecon -R {{ netbox_home }}/netbox/static
+      when: netbox_sefcontext is changed
+
+    - name: Iniciar servicios de NetBox y Nginx
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      loop:
+        - netbox
+        - netbox-rq
+        - nginx
+
+    - name: Esperar a que NetBox responda a través de Nginx
+      ansible.builtin.uri:
+        url: "http://127.0.0.1/netbox/"
+        status_code: 200
+      register: netbox_health
+      until: netbox_health.status | default(0) == 200
+      retries: 12
+      delay: 5
+
+    - name: Abrir HTTP para el frontend de NetBox
+      ansible.posix.firewalld:
+        service: http
+        permanent: true
+        immediate: true
+        state: enabled
+
+    - name: Mostrar resumen
+      ansible.builtin.debug:
+        msg:
+          - "NetBox {{ netbox_version }} quedó instalado."
+          - "URL: http://{{ ansible_default_ipv4.address }}/netbox/"
+          - "Credenciales: credentials/netbox.yml"

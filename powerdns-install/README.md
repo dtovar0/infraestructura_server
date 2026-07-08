@@ -70,7 +70,12 @@ Al terminar:
 
 - La contraseña de la base de datos, la clave de la API y la `session_key` de
   Poweradmin se generan la primera vez y se guardan en `credentials/` en la
-  máquina de control (idempotencia). **Ese directorio está en `.gitignore`.**
+  máquina de control. **Ese directorio está en `.gitignore`.**
+- **Cada ejecución reinstala desde cero**: detiene los servicios, elimina la
+  base de datos `powerdns`, su usuario y las instalaciones previas de
+  Poweradmin, y lo recrea todo con las credenciales actuales. Las zonas de
+  `pdns_zones` y los registros de `service_dns_records` se regeneran; los
+  registros creados a mano en Poweradmin **se pierden** al reejecutar.
 - El playbook instala tanto `recursor.conf` (recursor 4.x, Ubuntu 22.04) como
   `recursor.yml` (recursor 5.x, Ubuntu 24.04 / EPEL recientes): cada versión
   lee el suyo e ignora el otro.

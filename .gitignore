@@ -1,1 +1,12 @@
+# === INICIO GITIGNORE ===
 credentials/
+venv/
+.venv/
+.env
+.env.example
+*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+integracion/logs/
+# === FIN GITIGNORE ===

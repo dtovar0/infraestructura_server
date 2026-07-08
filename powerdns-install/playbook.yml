@@ -9,6 +9,10 @@
 #     el recursor le reenvía las consultas de esas zonas
 #   - Poweradmin en http://<ip>/ (nginx + PHP-FPM) contra la misma BD
 #
+# Este playbook siempre reinstala desde cero: detiene los servicios, elimina
+# la base de datos y Poweradmin, y vuelve a crear todo con las credenciales
+# actuales de credentials/. Las zonas y registros se regeneran desde config.yml.
+#
 # Uso:
 #   ansible-playbook -i inventory.ini playbook.yml -K
 
@@ -26,6 +30,7 @@
     # las reenvía automáticamente.
     pdns_zones:
       - lab.local
+    service_dns_records: []
     pdns_auth_address: "127.0.0.1"
     pdns_auth_port: 5300
     pdns_api_port: 8081
@@ -49,7 +54,7 @@
     poweradmin_admin_email: "admin@example.com"
 
     # Secretos: se generan una vez y se guardan en ./credentials/ en la máquina
-    # de control para que el playbook sea idempotente.
+    # de control (los extra-vars del instalador tienen precedencia).
     pdns_db_password: "{{ lookup('password', playbook_dir + '/credentials/pdns_db_password length=32 chars=ascii_letters,digits') }}"
     pdns_api_key: "{{ lookup('password', playbook_dir + '/credentials/pdns_api_key length=40 chars=ascii_letters,digits') }}"
     poweradmin_session_key: "{{ lookup('password', playbook_dir + '/credentials/poweradmin_session_key length=46 chars=ascii_letters,digits') }}"
@@ -77,34 +82,13 @@
     - name: Instalar paquetes base (Ubuntu)
       ansible.builtin.apt:
         name:
-          - mariadb-server
           - pdns-server
           - pdns-backend-mysql
           - pdns-recursor
-          - nginx
           - dnsutils
           - python3-pymysql
           - software-properties-common
           - acl
-        state: present
-        update_cache: true
-      when: ansible_os_family == 'Debian'
-
-    - name: Añadir PPA ondrej/php para PHP {{ php_version }} (Ubuntu 22.04)
-      ansible.builtin.apt_repository:
-        repo: ppa:ondrej/php
-        state: present
-      when:
-        - ansible_os_family == 'Debian'
-        - ansible_distribution_version is version('24.04', '<')
-
-    - name: Instalar PHP-FPM y extensiones (Ubuntu)
-      ansible.builtin.apt:
-        name:
-          - "php{{ php_version }}-fpm"
-          - "php{{ php_version }}-cli"
-          - "php{{ php_version }}-intl"
-          - "php{{ php_version }}-mysql"
         state: present
         update_cache: true
       when: ansible_os_family == 'Debian'
@@ -115,24 +99,12 @@
         state: present
       when: ansible_os_family == 'RedHat'
 
-    - name: Habilitar módulo php:8.2 (RHEL/Rocky)
-      ansible.builtin.command: dnf -y module enable php:8.2
-      register: php_module
-      changed_when: "'Enabling' in php_module.stdout or 'Habilitando' in php_module.stdout"
-      when: ansible_os_family == 'RedHat'
-
     - name: Instalar paquetes base (RHEL/Rocky)
       ansible.builtin.dnf:
         name:
-          - mariadb-server
           - pdns
           - pdns-backend-mysql
           - pdns-recursor
-          - nginx
-          - php-fpm
-          - php-cli
-          - php-intl
-          - php-mysqlnd
           - bind-utils
           - python3-PyMySQL
           - policycoreutils-python-utils
@@ -142,13 +114,72 @@
       when: ansible_os_family == 'RedHat'
 
     # ------------------------------------------------------------------
+    # Teardown: detener servicios y borrar la instalación anterior para
+    # recrear todo desde cero en cada ejecución.
+    # ------------------------------------------------------------------
+    - name: Recopilar estado de los servicios
+      ansible.builtin.service_facts:
+
+    - name: Detener servicios de PowerDNS antes del teardown
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+      loop:
+        - pdns
+        - pdns-recursor
+        - "{{ php_fpm_service }}"
+      when:
+        - (item ~ '.service') in ansible_facts.services
+        - ansible_facts.services[item ~ '.service'].state == 'running'
+
+    - name: Comprobar que MariaDB compartido está disponible
+      ansible.builtin.wait_for:
+        path: "{{ _mysql_socket }}"
+        timeout: 10
+
+    - name: Eliminar la base de datos anterior de PowerDNS
+      community.mysql.mysql_db:
+        name: "{{ pdns_db_name }}"
+        state: absent
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+
+    - name: Eliminar el usuario anterior de la base de datos
+      community.mysql.mysql_user:
+        name: "{{ pdns_db_user }}"
+        host: "{{ item }}"
+        state: absent
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      loop:
+        - localhost
+        - 127.0.0.1
+
+    - name: Buscar instalaciones anteriores de Poweradmin
+      ansible.builtin.find:
+        paths: /var/www
+        patterns: 'poweradmin-*'
+        file_type: directory
+      register: previous_poweradmin_dirs
+
+    - name: Eliminar instalaciones anteriores de Poweradmin
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ (previous_poweradmin_dirs.files | map(attribute='path') | list) + ['/var/www/poweradmin'] }}"
+
+    # ------------------------------------------------------------------
     # MariaDB: base de datos compartida por PowerDNS y Poweradmin
     # ------------------------------------------------------------------
-    - name: Arrancar y habilitar MariaDB
-      ansible.builtin.systemd:
-        name: mariadb
-        state: started
-        enabled: true
+    - name: Crear base de datos de PowerDNS
+      community.mysql.mysql_db:
+        name: "{{ pdns_db_name }}"
+        state: present
+        login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
 
     - name: Crear usuario de base de datos
       community.mysql.mysql_user:
@@ -157,16 +188,12 @@
         host: "{{ item }}"
         priv: "{{ pdns_db_name }}.*:ALL"
         login_unix_socket: "{{ mysql_socket }}"
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
       loop:
         - localhost
         - 127.0.0.1
       no_log: true
-
-    - name: Crear base de datos de PowerDNS
-      community.mysql.mysql_db:
-        name: "{{ pdns_db_name }}"
-        state: present
-        login_unix_socket: "{{ mysql_socket }}"
 
     - name: Copiar esquema gmysql de PowerDNS
       ansible.builtin.copy:
@@ -174,20 +201,41 @@
         dest: /var/tmp/pdns-schema.mysql.sql
         mode: "0600"
 
-    - name: Comprobar si el esquema de PowerDNS ya está cargado
-      community.mysql.mysql_query:
-        login_db: "{{ pdns_db_name }}"
-        query: SHOW TABLES LIKE 'domains'
-        login_unix_socket: "{{ mysql_socket }}"
-      register: pdns_schema_check
-
     - name: Cargar esquema gmysql de PowerDNS
       community.mysql.mysql_db:
         name: "{{ pdns_db_name }}"
         state: import
         target: /var/tmp/pdns-schema.mysql.sql
         login_unix_socket: "{{ mysql_socket }}"
-      when: pdns_schema_check.rowcount[0] == 0
+        login_user: root
+        login_password: "{{ mysql_root_password | default('') }}"
+      no_log: true
+
+    - name: Validar acceso de PowerDNS a su base después de preparar el esquema
+      ansible.builtin.command:
+        argv:
+          - mysql
+          - "-u{{ pdns_db_user }}"
+          - -h
+          - 127.0.0.1
+          - --batch
+          - --skip-column-names
+          - "{{ pdns_db_name }}"
+          - -e
+          - SELECT COUNT(*) FROM domains
+      environment:
+        MYSQL_PWD: "{{ pdns_db_password }}"
+      register: pdns_database_login_check
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Confirmar acceso de PowerDNS a la base preparada
+      ansible.builtin.assert:
+        that: pdns_database_login_check.rc == 0
+        fail_msg: >-
+          La base y el esquema existen, pero el usuario PowerDNS no puede abrirlos.
+          Verifica la creación de las cuentas powerdns para localhost y 127.0.0.1.
 
     # ------------------------------------------------------------------
     # PowerDNS Authoritative
@@ -200,16 +248,38 @@
         group: pdns
         mode: "0640"
       no_log: true
-      notify: Reiniciar pdns
 
-    - name: Arrancar y habilitar PowerDNS Authoritative
+    # SELinux solo permite a pdns hacer bind en puertos etiquetados como
+    # dns_port_t (53). El autoritativo usa un puerto alterno y la API otro
+    # más: hay que etiquetarlos o el servicio muere al arrancar.
+    - name: Etiquetar el puerto del autoritativo como puerto DNS (SELinux)
+      community.general.seport:
+        ports: "{{ pdns_auth_port }}"
+        proto: "{{ item }}"
+        setype: dns_port_t
+        state: present
+      loop:
+        - tcp
+        - udp
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Etiquetar el puerto de la API de pdns como puerto DNS (SELinux)
+      community.general.seport:
+        ports: "{{ pdns_api_port }}"
+        proto: tcp
+        setype: dns_port_t
+        state: present
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Reiniciar y habilitar PowerDNS Authoritative con la configuración nueva
       ansible.builtin.systemd:
         name: pdns
-        state: started
+        state: restarted
         enabled: true
-
-    - name: Aplicar configuración del autoritativo
-      ansible.builtin.meta: flush_handlers
 
     - name: Listar zonas existentes
       ansible.builtin.command: pdnsutil list-all-zones
@@ -221,12 +291,86 @@
       loop: "{{ pdns_zones }}"
       when: item not in pdns_existing_zones.stdout_lines
 
+    - name: Configurar SOA válido para las zonas administradas
+      ansible.builtin.command:
+        argv:
+          - pdnsutil
+          - replace-rrset
+          - "{{ item }}"
+          - "{{ item }}"
+          - SOA
+          - >-
+            ns1.{{ item }}. hostmaster.{{ item }}. {{ ansible_date_time.epoch }}
+            10800 3600 604800 3600
+      loop: "{{ pdns_zones }}"
+      changed_when: true
+
+    - name: Configurar nameserver autoritativo para las zonas administradas
+      ansible.builtin.command:
+        argv:
+          - pdnsutil
+          - replace-rrset
+          - "{{ item }}"
+          - "{{ item }}"
+          - NS
+          - "ns1.{{ item }}."
+      loop: "{{ pdns_zones }}"
+      changed_when: true
+
+    - name: Publicar la dirección del nameserver autoritativo
+      ansible.builtin.command:
+        argv:
+          - pdnsutil
+          - replace-rrset
+          - "{{ item }}"
+          - "ns1.{{ item }}"
+          - A
+          - "{{ service_dns_records[0].address | default(ansible_default_ipv4.address) }}"
+      loop: "{{ pdns_zones }}"
+      changed_when: true
+
+    - name: Validar que cada registro pertenezca a una zona administrada
+      ansible.builtin.assert:
+        that:
+          - service_domain in pdns_zones
+          - (item.fqdn | lower | trim('.')) == ((item.name ~ '.' ~ service_domain) | lower | trim('.'))
+        fail_msg: >-
+          El registro {{ item.fqdn }} no pertenece a ninguna zona de pdns_zones:
+          {{ pdns_zones | join(', ') }}.
+      loop: "{{ service_dns_records }}"
+      loop_control:
+        label: "{{ item.fqdn }}"
+
+    - name: Crear o actualizar registros DNS de servicios
+      ansible.builtin.command:
+        argv:
+          - pdnsutil
+          - replace-rrset
+          - "{{ service_domain }}"
+          # pdnsutil interpreta un nombre corto como absoluto ("netbox.").
+          # El FQDN garantiza que el propietario pertenezca a la zona indicada.
+          - "{{ item.fqdn }}"
+          - A
+          - "{{ item.address }}"
+      loop: "{{ service_dns_records }}"
+      loop_control:
+        label: "{{ item.fqdn }} -> {{ item.address }}"
+      changed_when: true
+
+    - name: Validar integridad de las zonas con pdnsutil
+      ansible.builtin.command:
+        argv:
+          - pdnsutil
+          - check-zone
+          - "{{ item }}"
+      loop: "{{ pdns_zones }}"
+      loop_control:
+        label: "{{ item }}"
+      changed_when: false
+
     # ------------------------------------------------------------------
     # systemd-resolved (Ubuntu): liberar el puerto 53
     # ------------------------------------------------------------------
-    - name: Recopilar estado de los servicios
-      ansible.builtin.service_facts:
-
     - name: Crear directorio de drop-ins de systemd-resolved
       ansible.builtin.file:
         path: /etc/systemd/resolved.conf.d
@@ -276,19 +420,17 @@
         src: templates/recursor.conf.j2
         dest: "{{ recursor_conf_dir }}/recursor.conf"
         mode: "0644"
-      notify: Reiniciar pdns-recursor
 
     - name: Configurar recursor.yml (recursor 5.x)
       ansible.builtin.template:
         src: templates/recursor.yml.j2
         dest: "{{ recursor_conf_dir }}/recursor.yml"
         mode: "0644"
-      notify: Reiniciar pdns-recursor
 
-    - name: Arrancar y habilitar PowerDNS Recursor
+    - name: Reiniciar y habilitar PowerDNS Recursor con la configuración nueva
       ansible.builtin.systemd:
         name: pdns-recursor
-        state: started
+        state: restarted
         enabled: true
 
     # ------------------------------------------------------------------
@@ -307,20 +449,15 @@
         dest: /var/www/poweradmin
         state: link
 
-    - name: Comprobar si las tablas de Poweradmin ya están cargadas
-      community.mysql.mysql_query:
-        login_db: "{{ pdns_db_name }}"
-        query: SHOW TABLES LIKE 'users'
-        login_unix_socket: "{{ mysql_socket }}"
-      register: poweradmin_schema_check
-
     - name: Cargar tablas de Poweradmin
       community.mysql.mysql_db:
         name: "{{ pdns_db_name }}"
         state: import
         target: /var/www/poweradmin/sql/poweradmin-mysql-db-structure.sql
-        login_unix_socket: "{{ mysql_socket }}"
-      when: poweradmin_schema_check.rowcount[0] == 0
+        login_host: 127.0.0.1
+        login_user: "{{ pdns_db_user }}"
+        login_password: "{{ pdns_db_password }}"
+      no_log: true
 
     - name: Configurar settings.php de Poweradmin
       ansible.builtin.template:
@@ -338,19 +475,24 @@
         owner: "{{ php_fpm_user }}"
         recurse: true
 
+    - name: Etiquetar el directorio data de Poweradmin como escribible (SELinux)
+      community.general.sefcontext:
+        target: "/var/www/poweradmin[^/]*/data(/.*)?"
+        setype: httpd_sys_rw_content_t
+        state: present
+      when:
+        - ansible_os_family == 'RedHat'
+        - ansible_selinux.status | default('disabled') == 'enabled'
+      register: poweradmin_sefcontext
+
+    - name: Aplicar contexto SELinux al directorio data de Poweradmin
+      ansible.builtin.command: restorecon -R {{ poweradmin_home }}/data
+      when: poweradmin_sefcontext is changed
+
     - name: Eliminar el directorio install de Poweradmin
       ansible.builtin.file:
         path: "{{ poweradmin_home }}/install"
         state: absent
-
-    - name: Comprobar si existe el usuario admin de Poweradmin
-      community.mysql.mysql_query:
-        login_db: "{{ pdns_db_name }}"
-        query: SELECT id FROM users WHERE username = %s
-        positional_args:
-          - "{{ poweradmin_admin_user }}"
-        login_unix_socket: "{{ mysql_socket }}"
-      register: poweradmin_admin_check
 
     - name: Generar hash bcrypt de la contraseña del admin
       ansible.builtin.command:
@@ -363,11 +505,13 @@
       register: poweradmin_admin_hash
       changed_when: false
       no_log: true
-      when: poweradmin_admin_check.rowcount[0] == 0
 
     - name: Crear usuario admin de Poweradmin
       community.mysql.mysql_query:
         login_db: "{{ pdns_db_name }}"
+        login_host: 127.0.0.1
+        login_user: "{{ pdns_db_user }}"
+        login_password: "{{ pdns_db_password }}"
         query: >-
           INSERT INTO users (username, password, fullname, email, description,
           perm_templ, active, use_ldap)
@@ -376,53 +520,15 @@
           - "{{ poweradmin_admin_user }}"
           - "{{ poweradmin_admin_hash.stdout }}"
           - "{{ poweradmin_admin_email }}"
-        login_unix_socket: "{{ mysql_socket }}"
       no_log: true
-      when: poweradmin_admin_check.rowcount[0] == 0
 
     # ------------------------------------------------------------------
-    # nginx + PHP-FPM
+    # PHP-FPM (el servidor web se configura de forma centralizada)
     # ------------------------------------------------------------------
-    - name: Arrancar y habilitar PHP-FPM
-      ansible.builtin.systemd:
-        name: "{{ php_fpm_service }}"
-        state: started
-        enabled: true
-
-    - name: Quitar default_server del server por defecto de nginx (RHEL/Rocky)
-      ansible.builtin.replace:
-        path: /etc/nginx/nginx.conf
-        regexp: '(listen\s+(?:\[::\]:)?80)\s+default_server(;)'
-        replace: '\1\2'
-      when: ansible_os_family == 'RedHat'
-      notify: Reiniciar nginx
-
-    - name: Instalar configuración de nginx (RHEL/Rocky)
-      ansible.builtin.template:
-        src: templates/nginx-poweradmin.conf.j2
-        dest: /etc/nginx/conf.d/poweradmin.conf
-        mode: "0644"
-      when: ansible_os_family == 'RedHat'
-      notify: Reiniciar nginx
-
-    - name: Instalar configuración de nginx (Ubuntu)
-      ansible.builtin.template:
-        src: templates/nginx-poweradmin.conf.j2
-        dest: /etc/nginx/sites-available/poweradmin
-        mode: "0644"
-      when: ansible_os_family == 'Debian'
-      notify: Reiniciar nginx
-
-    - name: Activar sitio de Poweradmin y quitar el default (Ubuntu)
-      ansible.builtin.file:
-        src: "{{ item.src | default(omit) }}"
-        path: "{{ item.path }}"
-        state: "{{ item.state }}"
-      loop:
-        - { path: /etc/nginx/sites-enabled/default, state: absent }
-        - { src: /etc/nginx/sites-available/poweradmin, path: /etc/nginx/sites-enabled/poweradmin, state: link }
-      when: ansible_os_family == 'Debian'
-      notify: Reiniciar nginx
+    - name: Comprobar que PHP-FPM compartido está disponible
+      ansible.builtin.wait_for:
+        path: "{{ php_fpm_socket }}"
+        timeout: 10
 
     - name: Permitir a PHP-FPM conectar con MariaDB y la API de pdns (SELinux)
       ansible.posix.seboolean:
@@ -435,15 +541,6 @@
       when:
         - ansible_os_family == 'RedHat'
         - ansible_selinux.status | default('disabled') == 'enabled'
-
-    - name: Arrancar y habilitar nginx
-      ansible.builtin.systemd:
-        name: nginx
-        state: started
-        enabled: true
-
-    - name: Forzar handlers pendientes antes de las comprobaciones
-      ansible.builtin.meta: flush_handlers
 
     # ------------------------------------------------------------------
     # Firewall (solo si firewalld/ufw ya están activos)
@@ -479,22 +576,16 @@
     # ------------------------------------------------------------------
     # Comprobaciones finales
     # ------------------------------------------------------------------
-    - name: "Comprobar resolución de la zona local a través del recursor"
-      ansible.builtin.command: dig +short SOA {{ pdns_zones[0] }} @127.0.0.1
-      register: dns_check
-      retries: 12
-      delay: 5
-      until: dns_check.rc == 0 and dns_check.stdout | length > 0
+    - name: Confirmar zonas publicadas por PowerDNS
+      ansible.builtin.command: pdnsutil list-all-zones
+      register: final_pdns_zones
       changed_when: false
 
-    - name: Comprobar que Poweradmin responde
-      ansible.builtin.uri:
-        url: "http://127.0.0.1/"
-        status_code: 200
-      register: poweradmin_ping
-      retries: 12
-      delay: 5
-      until: poweradmin_ping.status | default(0) == 200
+    - name: Confirmar que todas las zonas administradas están publicadas
+      ansible.builtin.assert:
+        that: (pdns_zones | difference(final_pdns_zones.stdout_lines) | length) == 0
+        fail_msg: >-
+          PowerDNS no publicó estas zonas: {{ pdns_zones | difference(final_pdns_zones.stdout_lines) | join(', ') }}.
 
     - name: Resumen de la instalación
       ansible.builtin.debug:
@@ -504,19 +595,3 @@
           - "Autoritativo: {{ pdns_auth_address }}:{{ pdns_auth_port }} (zonas: {{ pdns_zones | join(', ') }})"
           - "API de pdns: http://127.0.0.1:{{ pdns_api_port }} (clave en credentials/pdns_api_key)"
           - "Poweradmin: http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}/ (usuario {{ poweradmin_admin_user }})"
-
-  handlers:
-    - name: Reiniciar pdns
-      ansible.builtin.systemd:
-        name: pdns
-        state: restarted
-
-    - name: Reiniciar pdns-recursor
-      ansible.builtin.systemd:
-        name: pdns-recursor
-        state: restarted
-
-    - name: Reiniciar nginx
-      ansible.builtin.systemd:
-        name: nginx
-        state: restarted

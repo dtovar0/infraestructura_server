@@ -30,6 +30,13 @@ REDIS = {
 }
 
 SECRET_KEY = '{{ netbox_secret_key }}'
+
+# Peppers para los tokens API v2 (NetBox >= 4.4). Diccionario de enteros a
+# cadenas de al menos 50 caracteres; el ID permite rotarlos sin invalidar
+# los tokens existentes.
+API_TOKEN_PEPPERS = {
+    1: '{{ netbox_token_pepper }}',
+}
 {% if sso_enabled | default(false) %}
 
 # --- SSO con Authelia (OIDC) ---

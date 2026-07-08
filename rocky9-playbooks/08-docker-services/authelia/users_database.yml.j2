@@ -1,0 +1,9 @@
+# {{ ansible_managed }}
+users:
+  {{ authelia_admin_user }}:
+    disabled: false
+    displayname: 'Administrator'
+    password: '{{ authelia_admin_hash }}'
+    email: {{ authelia_admin_email }}
+    groups:
+      - admins
